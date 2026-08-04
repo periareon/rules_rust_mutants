@@ -1,0 +1,80 @@
+# Changelog
+
+This project's version tracks the rules_rust release it is built against
+(`0.69.x` targets `rules_rust 0.69.0`), so the version number cannot carry
+semver signalling. Breaking changes are announced here instead.
+
+## Unreleased
+
+### Changed — mutation scores will go down
+
+`rust_mutation_test` now uses cargo-mutants' outcome taxonomy. Previously a
+mutant that **failed to compile** was scored `CAUGHT`; upstream calls that
+`unviable` and excludes it from the score entirely, on the grounds that failing
+to build says nothing about whether the tests would have noticed the behaviour
+change. Every score this rule reported before this release was inflated by the
+number of unviable mutants.
+
+The reported outcomes are now:
+
+| Outcome    | Meaning                                                  |
+| ---------- | -------------------------------------------------------- |
+| `CAUGHT`   | The mutant compiled and the tests failed.                 |
+| `MISSED`   | The mutant compiled and the tests passed — a test gap.    |
+| `UNVIABLE` | The mutant did not compile. Excluded from the score.      |
+| `TIMEOUT`  | The build or the tests exceeded their timeout.            |
+| `SUCCESS`  | A non-mutant scenario succeeded.                          |
+| `FAILURE`  | An outcome that fit none of the above; should be rare.    |
+
+The score is now reported over **viable** mutants, with the denominator
+printed:
+
+```text
+4 mutants tested: 3 caught, 1 unviable
+Caught 3 of 3 viable mutants (100%); 1 unviable excluded
+```
+
+For one release the runner also prints what the previous scoring would have
+reported, so the two numbers can be compared directly.
+
+`SURVIVED` is now spelled `MISSED`, matching cargo-mutants. Anything grepping
+the output for `SURVIVED` needs updating.
+
+### Added
+
+- **`fail_on`** selects which outcomes fail the Bazel target. The default is
+  `["missed", "timeout"]`, which tolerates unviable mutants. Set
+  `fail_on = ["missed", "timeout", "unviable"]` to keep something close to the
+  old strictness, or add `"unviable"` on its own to treat mutants that do not
+  compile as a problem to fix.
+- **`MUTANTS_EXIT_CODE`** is printed at the end of every run with the exit code
+  cargo-mutants itself would have returned (`0` success, `2` found problems,
+  `3` timeout, `4` baseline failed). Bazel only understands pass/fail, so this
+  is how CI can distinguish the cases.
+- Mutant names are now **workspace-relative**. `--Zmutate-file` roots the tree
+  at the mutated file's own directory and therefore reports a bare basename
+  (`lib.rs:2:5: ...`); the runner rewrites these back to real paths
+  (`test/unviable/lib.rs:2:5: ...`).
+
+  One consequence to be aware of: `exclude_re` is matched *inside*
+  cargo-mutants, against the un-rewritten basename form, so a pattern anchored
+  on a workspace-relative path can never match. Use path-based filtering
+  attributes rather than `exclude_re` for that.
+
+### Deprecated
+
+- **`allow_survivors`** is now defined as "remove `missed` from `fail_on`".
+  It still works. Starlark cannot distinguish an unset `fail_on` from one set
+  to its default, so when both are given `allow_survivors` wins rather than
+  being reported as a conflict.
+
+### Internal
+
+- The pinned cargo-mutants source moved from the `27.0.0-pre` commit
+  `f9ac4de` to **v27.1.0** (`8ab1dc7`). The `--list --json` shape is unchanged,
+  but `visit.rs`/`fnvalue.rs` did change: `NonZero<T>` mutations are new and
+  the scope of skip attributes changed, so the set of generated mutants can
+  move for crates using those types.
+- `//test:cargo_mutants_json_shape_test` locks in the JSON contract the runner
+  parses, so a future bump that changes the shape fails loudly instead of
+  silently dropping mutants.

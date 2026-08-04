@@ -1,19 +1,39 @@
 //! Mutation test runner.
 //!
-//! Generates mutations from Rust source files, compiles each mutant using
-//! rustc with provided parameters, runs the test binary, and reports results.
+//! Enumerates mutants with cargo-mutants, compiles each one using rustc with
+//! parameters reconstructed from rules_rust's canonical argument pipeline,
+//! runs the resulting test binary, and scores the result using the same
+//! taxonomy cargo-mutants uses.
 
-use std::collections::{HashMap, HashSet};
+mod mutants_json;
+mod outcome;
+
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
+use std::time::Instant;
 
-use serde_json::Value;
+use mutants_json::{
+    apply_unified_diff, parse_mutants_json, rewrite_diff_paths, rewrite_mutant_name,
+    unlocated_name, verify_mutation_confined,
+};
+use outcome::{
+    Exit, ExitCode, LabOutcome, Mutant, Phase, PhaseResult, Scenario, ScenarioOutcome,
+    SummaryOutcome,
+};
 
 // This must match `_CRATE_ROOT_PLACEHOLDER` in mutation_test.bzl.
 const CRATE_ROOT_PLACEHOLDER: &str = "__MUTATION_CRATE_ROOT__";
+
+/// Environment variables forwarded to the compile and test subprocesses.
+///
+/// This allowlist is the hermeticity boundary and is guarded by
+/// `//test:hermetic_env_support_test`. Do not add `GITHUB_*` here: GitHub
+/// annotations are decided in this process, whose own environment is
+/// untouched by this list.
 const PASSTHROUGH_ENV_VARS: &[&str] = &[
     "RUNFILES_DIR",
     "RUNFILES_MANIFEST_FILE",
@@ -31,6 +51,11 @@ const PASSTHROUGH_ENV_VARS: &[&str] = &[
     "SYSTEMDRIVE",
 ];
 
+/// Outcomes that `fail_on` accepts.
+const FAIL_ON_KEYS: &[&str] = &[
+    "missed", "timeout", "unviable", "failure", "caught", "success",
+];
+
 struct Args {
     rustc: PathBuf,
     params_file: PathBuf,
@@ -46,13 +71,30 @@ struct Args {
     mutants_config: Option<PathBuf>,
     exclude_re: Vec<String>,
     allow_survivors: bool,
+    fail_on: Vec<String>,
+}
+
+impl Args {
+    /// The set of outcomes that should fail the Bazel test.
+    ///
+    /// `allow_survivors` is the deprecated spelling of "drop `missed` from
+    /// `fail_on`". Starlark cannot distinguish an unset `fail_on` from one
+    /// explicitly set to the default, so when both are given `allow_survivors`
+    /// simply wins rather than being reported as a conflict.
+    fn effective_fail_on(&self) -> BTreeSet<String> {
+        let mut set: BTreeSet<String> = self.fail_on.iter().cloned().collect();
+        if self.allow_survivors {
+            set.remove("missed");
+        }
+        set
+    }
 }
 
 fn next_arg_value(raw: &[String], i: &mut usize, flag: &str) -> String {
     *i += 1;
     if *i >= raw.len() {
         eprintln!("Missing value for {}", flag);
-        std::process::exit(1);
+        std::process::exit(ExitCode::Usage as i32);
     }
     raw[*i].clone()
 }
@@ -72,6 +114,7 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
     let mut mutants_config = None;
     let mut exclude_re = Vec::new();
     let mut allow_survivors = false;
+    let mut fail_on = Vec::new();
 
     let mut i = 0;
     while i < raw.len() {
@@ -131,29 +174,43 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
             "--exclude-re" => {
                 exclude_re.push(next_arg_value(raw, &mut i, "--exclude-re"));
             }
+            "--fail-on" => {
+                fail_on.push(next_arg_value(raw, &mut i, "--fail-on"));
+            }
             "--allow-survivors" => {
                 allow_survivors = true;
             }
             other => {
                 eprintln!("Unknown argument: {}", other);
-                std::process::exit(1);
+                std::process::exit(ExitCode::Usage as i32);
             }
         }
         i += 1;
     }
 
+    for key in &fail_on {
+        if !FAIL_ON_KEYS.contains(&key.as_str()) {
+            eprintln!(
+                "Unknown --fail-on value '{}'; expected one of: {}",
+                key,
+                FAIL_ON_KEYS.join(", ")
+            );
+            std::process::exit(ExitCode::Usage as i32);
+        }
+    }
+
     Args {
         rustc: rustc.unwrap_or_else(|| {
             eprintln!("--rustc is required");
-            std::process::exit(1);
+            std::process::exit(ExitCode::Usage as i32);
         }),
         params_file: params_file.unwrap_or_else(|| {
             eprintln!("--params is required");
-            std::process::exit(1);
+            std::process::exit(ExitCode::Usage as i32);
         }),
         crate_root: crate_root.unwrap_or_else(|| {
             eprintln!("--crate-root is required");
-            std::process::exit(1);
+            std::process::exit(ExitCode::Usage as i32);
         }),
         sources_file,
         sources,
@@ -166,6 +223,7 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
         mutants_config,
         exclude_re,
         allow_survivors,
+        fail_on,
     }
 }
 
@@ -209,61 +267,26 @@ fn load_args_from_argv0() -> Option<Args> {
 /// Counter for unique temp directories
 static MUTANT_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum RunOutcome {
-    Passed,
-    CompileFailed(String),
-    TestsFailed(String),
-}
-
-#[derive(Debug, Clone)]
-struct FileMutant {
-    source_path: PathBuf,
-    name: String,
-    mutated_source: String,
-    diff: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum MutantStatus {
-    Caught,
-    Survived,
-}
-
-#[derive(Debug, Clone)]
-struct MutantResult {
-    name: String,
-    diff: String,
-    status: MutantStatus,
-}
-
-#[derive(Debug, Clone)]
-struct CampaignReport {
-    results: Vec<MutantResult>,
-}
-
-impl CampaignReport {
-    fn total(&self) -> usize {
-        self.results.len()
+fn exit_from_status(status: std::process::ExitStatus) -> Exit {
+    if let Some(code) = status.code() {
+        if code == 0 {
+            return Exit::Success;
+        }
+        return Exit::Failure(code);
     }
-
-    fn caught(&self) -> usize {
-        self.results
-            .iter()
-            .filter(|result| result.status == MutantStatus::Caught)
-            .count()
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return Exit::Signalled(signal);
+        }
     }
-
-    fn survived(&self) -> impl Iterator<Item = &MutantResult> {
-        self.results
-            .iter()
-            .filter(|result| result.status == MutantStatus::Survived)
-    }
+    Exit::Other
 }
 
-fn format_process_output(output: &Output) -> String {
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+fn format_streams(stdout: &[u8], stderr: &[u8]) -> String {
+    let stdout = String::from_utf8_lossy(stdout);
+    let stderr = String::from_utf8_lossy(stderr);
 
     match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
         (true, true) => "no output".to_string(),
@@ -464,181 +487,6 @@ fn create_unique_temp_dir() -> Result<PathBuf, String> {
     Err("Failed to allocate unique temp dir after 1000 attempts".to_string())
 }
 
-fn parse_hunk_old_start(line: &str) -> Option<usize> {
-    let at = line.find("@@")?;
-    let rest = &line[at + 2..];
-    let dash = rest.find('-')?;
-    let after_dash = &rest[dash + 1..];
-    let digits: String = after_dash
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse::<usize>().ok()
-}
-
-fn strip_trailing_newline(line: &str) -> &str {
-    line.strip_suffix('\n').unwrap_or(line)
-}
-
-fn apply_unified_diff(original: &str, diff: &str) -> Result<String, String> {
-    let original_lines: Vec<&str> = original.split_inclusive('\n').collect();
-    let mut output = String::new();
-    let mut original_index = 0usize;
-
-    let mut lines = diff.lines().peekable();
-    let mut saw_hunk = false;
-
-    while let Some(line) = lines.next() {
-        if line.starts_with("--- ") || line.starts_with("+++ ") {
-            continue;
-        }
-        if !line.starts_with("@@") {
-            continue;
-        }
-
-        saw_hunk = true;
-        let old_start = parse_hunk_old_start(line)
-            .ok_or_else(|| format!("Invalid unified diff hunk header: {}", line))?;
-        let target_index = old_start.saturating_sub(1);
-
-        while original_index < target_index && original_index < original_lines.len() {
-            output.push_str(original_lines[original_index]);
-            original_index += 1;
-        }
-
-        while let Some(next) = lines.peek().copied() {
-            if next.starts_with("@@") {
-                break;
-            }
-            let patch_line = lines.next().expect("peeked item should be available");
-            if patch_line == "\\ No newline at end of file" {
-                continue;
-            }
-            let (prefix, content) = patch_line.split_at(1);
-            let no_newline = matches!(lines.peek(), Some(&"\\ No newline at end of file"));
-            if no_newline {
-                lines.next();
-            }
-
-            match prefix {
-                " " => {
-                    let original_line = original_lines.get(original_index).ok_or_else(|| {
-                        "Unified diff context line exceeded source length".to_string()
-                    })?;
-                    if strip_trailing_newline(original_line) != content {
-                        return Err("Unified diff context line does not match source".to_string());
-                    }
-                    output.push_str(original_line);
-                    original_index += 1;
-                }
-                "-" => {
-                    let original_line = original_lines.get(original_index).ok_or_else(|| {
-                        "Unified diff deletion line exceeded source length".to_string()
-                    })?;
-                    if strip_trailing_newline(original_line) != content {
-                        return Err("Unified diff deletion line does not match source".to_string());
-                    }
-                    original_index += 1;
-                }
-                "+" => {
-                    output.push_str(content);
-                    if !no_newline {
-                        output.push('\n');
-                    }
-                }
-                _ => {
-                    return Err(format!("Unsupported unified diff line prefix '{}'", prefix));
-                }
-            }
-        }
-    }
-
-    if !saw_hunk {
-        return Err("No unified diff hunks were found".to_string());
-    }
-
-    while original_index < original_lines.len() {
-        output.push_str(original_lines[original_index]);
-        original_index += 1;
-    }
-
-    Ok(output)
-}
-
-#[derive(Debug, Clone)]
-struct CargoJsonMutant {
-    name: String,
-    diff: String,
-}
-
-fn collect_json_mutants_from_value(value: &Value, out: &mut Vec<CargoJsonMutant>) {
-    match value {
-        Value::Object(map) => {
-            let diff = map.get("diff").and_then(Value::as_str);
-            if let Some(diff) = diff {
-                let name = map
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .or_else(|| {
-                        map.get("genre")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned)
-                    })
-                    .unwrap_or_else(|| "cargo-mutants mutant".to_string());
-                out.push(CargoJsonMutant {
-                    name,
-                    diff: diff.to_owned(),
-                });
-            }
-            for nested in map.values() {
-                collect_json_mutants_from_value(nested, out);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                collect_json_mutants_from_value(item, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-// Empty mutant lists are valid and mean "no mutations generated".
-fn parse_cargo_mutants_json(output: &str) -> Result<Vec<CargoJsonMutant>, String> {
-    let mut mutants = Vec::new();
-    let trimmed_output = output.trim();
-
-    if trimmed_output.is_empty() {
-        return Ok(mutants);
-    }
-
-    if let Ok(value) = serde_json::from_str::<Value>(trimmed_output) {
-        collect_json_mutants_from_value(&value, &mut mutants);
-        return Ok(mutants);
-    } else {
-        let mut parsed_any_json_line = false;
-        for line in trimmed_output.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
-                parsed_any_json_line = true;
-                collect_json_mutants_from_value(&value, &mut mutants);
-            }
-        }
-        if !parsed_any_json_line {
-            return Err("Failed to parse cargo-mutants JSON output".to_string());
-        }
-    }
-
-    Ok(mutants)
-}
-
 fn subprocess_base_env() -> Result<HashMap<OsString, OsString>, String> {
     let mut env = HashMap::new();
     for key in PASSTHROUGH_ENV_VARS {
@@ -702,18 +550,29 @@ fn cargo_mutants_available(cargo_mutants: &Path, base_env: &HashMap<OsString, Os
     }
 }
 
-fn collect_file_mutants_with_cargo_mutants(
+/// Workspace-relative path as a string, for names and reports.
+fn display_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn basename(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| display_path(path))
+}
+
+fn collect_mutants_with_cargo_mutants(
     cargo_mutants: &Path,
     cargo: &Path,
     mutants_config: Option<&Path>,
     exclude_re: &[String],
     sources: &HashMap<PathBuf, String>,
     base_env: &HashMap<OsString, OsString>,
-) -> Result<Vec<FileMutant>, String> {
+) -> Result<Vec<Mutant>, String> {
     let mut source_paths: Vec<PathBuf> = sources.keys().cloned().collect();
     source_paths.sort();
 
-    let mut file_mutants = Vec::new();
+    let mut mutants = Vec::new();
     for source_path in source_paths {
         let source = sources
             .get(&source_path)
@@ -747,41 +606,66 @@ fn collect_file_mutants_with_cargo_mutants(
             return Err(format!(
                 "cargo-mutants --Zmutate-file failed for {}:\n{}",
                 source_path.display(),
-                format_process_output(&output)
+                format_streams(&output.stdout, &output.stderr)
             ));
         }
 
         let json = String::from_utf8_lossy(&output.stdout);
-        let json_mutants = parse_cargo_mutants_json(&json)?;
-        for json_mutant in json_mutants {
-            let mutated_source = apply_unified_diff(source, &json_mutant.diff).map_err(|e| {
+        let raw_mutants = parse_mutants_json(&json)?;
+
+        let display = display_path(&source_path);
+        let file_basename = basename(&source_path);
+        for raw in raw_mutants {
+            // cargo-mutants reports paths relative to the mutated file's own
+            // directory; recover the workspace-relative form we already know.
+            let name = rewrite_mutant_name(&raw.name, &file_basename, &display);
+            let unlocated =
+                unlocated_name(&name, &display, raw.span_start_line, raw.span_start_column);
+            let diff = rewrite_diff_paths(&raw.diff, &file_basename, &display);
+
+            let mutated_source = apply_unified_diff(source, &raw.diff).map_err(|e| {
                 format!(
                     "Failed to apply cargo-mutants diff for {} ({}): {}",
                     source_path.display(),
-                    json_mutant.name,
+                    name,
                     e
                 )
             })?;
-            file_mutants.push(FileMutant {
+
+            // Guard against patching the wrong region: that would score a
+            // mutant other than the one being reported.
+            verify_mutation_confined(
+                source,
+                &mutated_source,
+                raw.span_start_line,
+                raw.span_end_line,
+            )
+            .map_err(|e| format!("Mutation {} was applied incorrectly: {}", name, e))?;
+
+            mutants.push(Mutant {
                 source_path: source_path.clone(),
-                name: json_mutant.name,
+                name,
+                unlocated_name: unlocated,
+                genre: raw.genre,
+                span_start_line: raw.span_start_line,
+                span_end_line: raw.span_end_line,
                 mutated_source,
-                diff: json_mutant.diff,
+                diff,
             });
         }
     }
 
-    Ok(file_mutants)
+    Ok(mutants)
 }
 
-fn collect_file_mutants(
+fn collect_mutants(
     sources: &HashMap<PathBuf, String>,
     cargo_mutants: &Path,
     cargo: &Path,
     mutants_config: Option<&Path>,
     exclude_re: &[String],
     base_env: &HashMap<OsString, OsString>,
-) -> Result<Vec<FileMutant>, String> {
+) -> Result<Vec<Mutant>, String> {
     if !cargo_mutants_available(cargo_mutants, base_env) {
         return Err(format!(
             "cargo-mutants executable was not available from '{}'.",
@@ -789,7 +673,7 @@ fn collect_file_mutants(
         ));
     }
     println!("Generating mutants with cargo-mutants...");
-    collect_file_mutants_with_cargo_mutants(
+    collect_mutants_with_cargo_mutants(
         cargo_mutants,
         cargo,
         mutants_config,
@@ -799,58 +683,58 @@ fn collect_file_mutants(
     )
 }
 
-fn mutant_name(index: usize, file_mutant: &FileMutant) -> String {
-    format!("mutant_{}_{}", index, file_mutant.name)
+fn describe_baseline_failure(baseline: &ScenarioOutcome) -> String {
+    if let Some(build) = baseline.phase_result(Phase::Build) {
+        if !build.is_success() {
+            return format!(
+                "Baseline compile failed ({}):\n{}",
+                build.process_status, build.output
+            );
+        }
+    }
+    if let Some(test) = baseline.phase_result(Phase::Test) {
+        if !test.is_success() {
+            return format!(
+                "Baseline tests failed ({}):\n{}",
+                test.process_status, test.output
+            );
+        }
+    }
+    format!("Baseline did not succeed: {:?}", baseline.summary())
 }
 
-fn run_mutation_campaign<F>(
-    file_mutants: &[FileMutant],
-    mut execute_case: F,
-) -> Result<CampaignReport, String>
+fn run_mutation_campaign<F>(mutants: &[Mutant], mut execute: F) -> Result<LabOutcome, String>
 where
-    F: FnMut(Option<&FileMutant>) -> Result<RunOutcome, String>,
+    F: FnMut(Option<&Mutant>) -> Result<Vec<PhaseResult>, String>,
 {
-    match execute_case(None) {
-        Ok(RunOutcome::Passed) => {}
-        Ok(RunOutcome::CompileFailed(details)) => {
-            return Err(format!("Baseline compile failed:\n{}", details));
-        }
-        Ok(RunOutcome::TestsFailed(details)) => {
-            return Err(format!("Baseline tests failed:\n{}", details));
-        }
-        Err(e) => {
-            return Err(format!("Baseline infrastructure error: {}", e));
-        }
+    let baseline_phases =
+        execute(None).map_err(|e| format!("Baseline infrastructure error: {}", e))?;
+    let baseline = ScenarioOutcome::new(Scenario::Baseline, baseline_phases);
+    if baseline.summary() != SummaryOutcome::Success {
+        return Err(describe_baseline_failure(&baseline));
     }
 
-    let mut results = Vec::with_capacity(file_mutants.len());
-    for (index, file_mutant) in file_mutants.iter().enumerate() {
-        let name = mutant_name(index, file_mutant);
-        let outcome = match execute_case(Some(file_mutant)) {
-            Ok(outcome) => outcome,
-            Err(e) => {
-                return Err(format!(
-                    "Infrastructure error while evaluating {}: {}",
-                    name, e
-                ));
-            }
-        };
-        let status = match outcome {
-            RunOutcome::Passed => MutantStatus::Survived,
-            RunOutcome::CompileFailed(_) | RunOutcome::TestsFailed(_) => MutantStatus::Caught,
-        };
+    let mut lab = LabOutcome::new();
+    lab.add(baseline);
 
-        results.push(MutantResult {
-            name,
-            diff: file_mutant.diff.clone(),
-            status,
-        });
+    for mutant in mutants {
+        let phases = execute(Some(mutant)).map_err(|e| {
+            format!(
+                "Infrastructure error while evaluating {}: {}",
+                mutant.name, e
+            )
+        })?;
+        lab.add(ScenarioOutcome::new(
+            Scenario::Mutant(mutant.clone()),
+            phases,
+        ));
     }
 
-    Ok(CampaignReport { results })
+    Ok(lab)
 }
 
-fn compile_and_test_case(
+#[allow(clippy::too_many_arguments)]
+fn run_scenario(
     rustc: &Path,
     params: &[String],
     rustc_env: &HashMap<String, String>,
@@ -858,7 +742,7 @@ fn compile_and_test_case(
     input_files: &HashMap<PathBuf, Vec<u8>>,
     mutation: Option<(&Path, &str)>,
     base_env: &HashMap<OsString, OsString>,
-) -> Result<RunOutcome, String> {
+) -> Result<Vec<PhaseResult>, String> {
     if let Some((source_path, _)) = mutation {
         if !input_files.contains_key(source_path) {
             return Err(format!(
@@ -887,6 +771,7 @@ fn compile_and_test_case(
     }
 
     let result = (|| {
+        let mut phases = Vec::new();
         let output_path = tmp_dir.join("test_binary");
         let mutated_root = tmp_dir.join(crate_root);
         let manifest_dir = crate_root
@@ -894,6 +779,11 @@ fn compile_and_test_case(
             .map(|p| tmp_dir.join(p))
             .unwrap_or_else(|| tmp_dir.clone());
         let compile_params = render_compile_params(params, &mutated_root);
+
+        let mut compile_argv = vec![rustc.display().to_string()];
+        compile_argv.extend(compile_params.iter().cloned());
+        compile_argv.push("-o".to_string());
+        compile_argv.push(output_path.display().to_string());
 
         let mut compile_cmd = Command::new(rustc);
         configure_command_env(&mut compile_cmd, base_env)
@@ -903,25 +793,41 @@ fn compile_and_test_case(
             .envs(rustc_env)
             .env("CARGO_MANIFEST_DIR", manifest_dir);
 
+        let build_start = Instant::now();
         let compile = compile_cmd
             .output()
             .map_err(|e| format!("Failed to run rustc: {}", e))?;
+        phases.push(PhaseResult {
+            phase: Phase::Build,
+            duration: build_start.elapsed(),
+            process_status: exit_from_status(compile.status),
+            argv: compile_argv,
+            output: format_streams(&compile.stdout, &compile.stderr),
+        });
 
         if !compile.status.success() {
-            return Ok(RunOutcome::CompileFailed(format_process_output(&compile)));
+            return Ok(phases);
         }
 
-        let mut test = Command::new(&output_path);
-        let test = configure_command_env(&mut test, base_env)
+        let test_argv = vec![
+            output_path.display().to_string(),
+            "--test-threads=1".to_string(),
+        ];
+        let mut test_cmd = Command::new(&output_path);
+        let test_start = Instant::now();
+        let test = configure_command_env(&mut test_cmd, base_env)
             .arg("--test-threads=1")
             .output()
             .map_err(|e| format!("Failed to run test: {}", e))?;
+        phases.push(PhaseResult {
+            phase: Phase::Test,
+            duration: test_start.elapsed(),
+            process_status: exit_from_status(test.status),
+            argv: test_argv,
+            output: format_streams(&test.stdout, &test.stderr),
+        });
 
-        if !test.status.success() {
-            return Ok(RunOutcome::TestsFailed(format_process_output(&test)));
-        }
-
-        Ok(RunOutcome::Passed)
+        Ok(phases)
     })();
 
     let _ = fs::remove_dir_all(&tmp_dir);
@@ -946,99 +852,192 @@ fn ensure_external_symlink() {
     }
 }
 
-fn main() {
+fn print_migration_banner(lab: &LabOutcome) {
+    let legacy = lab.legacy_caught();
+    if legacy == lab.caught {
+        return;
+    }
+    println!();
+    println!("NOTE: scoring changed in rules_rust_mutants 0.70.0.");
+    println!(
+        "  Mutants that fail to compile are now reported as UNVIABLE and excluded from the score,"
+    );
+    println!("  and timeouts are reported as TIMEOUT, matching cargo-mutants. Previously all of");
+    println!("  these counted as CAUGHT.");
+    println!(
+        "  Under the previous scoring this run would have reported {} of {} caught.",
+        legacy, lab.total_mutants
+    );
+    println!("  See CHANGELOG.md for how to adjust `fail_on`.");
+}
+
+fn print_report(lab: &LabOutcome) {
+    println!("Generated {} mutants", lab.total_mutants);
+    for outcome in lab.mutant_outcomes() {
+        let mutant = outcome
+            .scenario
+            .mutant()
+            .expect("mutant outcomes carry a mutant");
+        println!("  {} - {}", mutant.name, outcome.summary().label());
+    }
+
+    println!();
+    println!("Mutation Testing Summary");
+    println!("========================");
+    println!("{}", lab.summary_string());
+
+    match lab.score() {
+        Some(score) => println!(
+            "Caught {} of {} viable mutants ({:.0}%){}",
+            lab.caught,
+            lab.viable(),
+            score * 100.0,
+            if lab.unviable > 0 {
+                format!("; {} unviable excluded", lab.unviable)
+            } else {
+                String::new()
+            }
+        ),
+        None => println!(
+            "No viable mutants: all {} mutants failed to compile.",
+            lab.total_mutants
+        ),
+    }
+
+    for (summary, heading) in [
+        (
+            SummaryOutcome::MissedMutant,
+            "Missed mutants (surviving mutants \u{2014} test gaps):",
+        ),
+        (SummaryOutcome::Timeout, "Timed out mutants:"),
+        (SummaryOutcome::Failure, "Unclassified failures:"),
+    ] {
+        let outcomes: Vec<&ScenarioOutcome> = lab.outcomes_with_summary(summary).collect();
+        if outcomes.is_empty() {
+            continue;
+        }
+        println!();
+        println!("{}", heading);
+        for outcome in outcomes {
+            let mutant = outcome
+                .scenario
+                .mutant()
+                .expect("mutant outcomes carry a mutant");
+            println!("  - {}", mutant.name);
+            for line in mutant.diff.lines() {
+                println!("    {}", line);
+            }
+            println!();
+        }
+    }
+
+    // Unviable mutants are listed without diffs: they say nothing about test
+    // quality, and their compile errors go to the log artifacts instead.
+    let unviable: Vec<&ScenarioOutcome> = lab
+        .outcomes_with_summary(SummaryOutcome::Unviable)
+        .collect();
+    if !unviable.is_empty() {
+        println!();
+        println!("Unviable mutants (did not compile; excluded from the score):");
+        for outcome in unviable {
+            let mutant = outcome
+                .scenario
+                .mutant()
+                .expect("mutant outcomes carry a mutant");
+            println!("  - {}", mutant.name);
+        }
+    }
+
+    print_migration_banner(lab);
+
+    let exit_code = lab.exit_code();
+    println!();
+    println!(
+        "MUTANTS_EXIT_CODE: {} ({})",
+        exit_code as i32,
+        exit_code.name()
+    );
+}
+
+/// Which configured outcomes actually occurred, in a stable order.
+fn triggered_fail_on(lab: &LabOutcome, fail_on: &BTreeSet<String>) -> Vec<String> {
+    let counts = [
+        (SummaryOutcome::MissedMutant, lab.missed),
+        (SummaryOutcome::Timeout, lab.timeout),
+        (SummaryOutcome::Unviable, lab.unviable),
+        (SummaryOutcome::Failure, lab.failure),
+        (SummaryOutcome::CaughtMutant, lab.caught),
+        (SummaryOutcome::Success, lab.success),
+    ];
+    counts
+        .iter()
+        .filter(|(summary, count)| *count > 0 && fail_on.contains(summary.fail_on_key()))
+        .map(|(summary, count)| format!("{} {}", count, summary.fail_on_key()))
+        .collect()
+}
+
+fn run() -> i32 {
     ensure_external_symlink();
     let args = load_args_from_env()
         .or_else(load_args_from_argv0)
         .unwrap_or_else(parse_args);
 
-    let params = match load_rustc_params(&args.params_file) {
-        Ok(params) => params,
-        Err(e) => {
-            eprintln!("{}", e);
-            std::process::exit(1);
-        }
-    };
+    macro_rules! bail {
+        ($result:expr) => {
+            match $result {
+                Ok(value) => value,
+                Err(e) => {
+                    eprintln!("{}", e);
+                    return ExitCode::Software as i32;
+                }
+            }
+        };
+    }
 
-    // Read mutation source files.
+    let params = bail!(load_rustc_params(&args.params_file));
+    let source_paths = bail!(read_source_paths(&args));
+    let input_paths = bail!(read_input_paths(&args, &source_paths));
+
     let mut sources: HashMap<PathBuf, String> = HashMap::new();
-    let source_paths = match read_source_paths(&args) {
-        Ok(paths) => paths,
-        Err(e) => {
-            eprintln!("{}", e);
-            std::process::exit(1);
-        }
-    };
-    let input_paths = match read_input_paths(&args, &source_paths) {
-        Ok(paths) => paths,
-        Err(e) => {
-            eprintln!("{}", e);
-            std::process::exit(1);
-        }
-    };
     for src in &source_paths {
-        let content = fs::read_to_string(src)
-            .unwrap_or_else(|e| panic!("Failed to read mutation source {}: {}", src.display(), e));
+        let content = bail!(fs::read_to_string(src).map_err(|e| format!(
+            "Failed to read mutation source {}: {}",
+            src.display(),
+            e
+        )));
         sources.insert(src.clone(), content);
     }
-    let input_files = match read_input_files(&input_paths) {
-        Ok(files) => files,
-        Err(e) => {
-            eprintln!("{}", e);
-            std::process::exit(1);
-        }
-    };
-    let rustc_env = match load_rustc_env(&args) {
-        Ok(env) => env,
-        Err(e) => {
-            eprintln!("{}", e);
-            std::process::exit(1);
-        }
-    };
-    let subprocess_env = match subprocess_base_env() {
-        Ok(env) => env,
-        Err(e) => {
-            eprintln!("{}", e);
-            std::process::exit(1);
-        }
-    };
+
+    let input_files = bail!(read_input_files(&input_paths));
+    let rustc_env = bail!(load_rustc_env(&args));
+    let subprocess_env = bail!(subprocess_base_env());
 
     if !sources.contains_key(&args.crate_root) {
-        panic!("Crate root {} not in sources", args.crate_root.display());
+        eprintln!("Crate root {} not in sources", args.crate_root.display());
+        return ExitCode::Software as i32;
     }
 
     let cwd = std::env::current_dir().ok();
-    let cargo = args.cargo.clone().unwrap_or_else(|| PathBuf::from("cargo"));
-    let cargo = if cargo.is_absolute() {
-        cargo
-    } else if let Some(cwd) = &cwd {
-        cwd.join(cargo)
-    } else {
-        PathBuf::from("cargo")
+    let absolutize = |path: PathBuf| -> PathBuf {
+        if path.is_absolute() {
+            path
+        } else if let Some(cwd) = &cwd {
+            cwd.join(path)
+        } else {
+            path
+        }
     };
 
-    let cargo_mutants = args
-        .cargo_mutants
-        .clone()
-        .or_else(|| args.cargo.clone())
-        .unwrap_or_else(|| PathBuf::from("cargo-mutants"));
-    let cargo_mutants = if cargo_mutants.is_absolute() {
-        cargo_mutants
-    } else if let Some(cwd) = &cwd {
-        cwd.join(cargo_mutants)
-    } else {
-        PathBuf::from("cargo-mutants")
-    };
-    let mutants_config = args.mutants_config.clone().map(|config| {
-        if config.is_absolute() {
-            config
-        } else if let Some(cwd) = &cwd {
-            cwd.join(config)
-        } else {
-            config
-        }
-    });
-    let file_mutants = match collect_file_mutants(
+    let cargo = absolutize(args.cargo.clone().unwrap_or_else(|| PathBuf::from("cargo")));
+    let cargo_mutants = absolutize(
+        args.cargo_mutants
+            .clone()
+            .or_else(|| args.cargo.clone())
+            .unwrap_or_else(|| PathBuf::from("cargo-mutants")),
+    );
+    let mutants_config = args.mutants_config.clone().map(absolutize);
+
+    let mutants = match collect_mutants(
         &sources,
         &cargo_mutants,
         &cargo,
@@ -1046,98 +1045,69 @@ fn main() {
         &args.exclude_re,
         &subprocess_env,
     ) {
-        Ok(m) => m,
+        Ok(mutants) => mutants,
         Err(e) => {
             eprintln!("Failed to generate mutants: {}", e);
-            std::process::exit(1);
+            return ExitCode::Software as i32;
         }
     };
 
     println!("Running baseline compile+test...");
-    let report = match run_mutation_campaign(&file_mutants, |mutation| match mutation {
-        None => compile_and_test_case(
+    let lab = match run_mutation_campaign(&mutants, |mutation| {
+        run_scenario(
             &args.rustc,
             &params,
             &rustc_env,
             &args.crate_root,
             &input_files,
-            None,
+            mutation.map(|m| (m.source_path.as_path(), m.mutated_source.as_str())),
             &subprocess_env,
-        ),
-        Some(file_mutant) => compile_and_test_case(
-            &args.rustc,
-            &params,
-            &rustc_env,
-            &args.crate_root,
-            &input_files,
-            Some((&file_mutant.source_path, &file_mutant.mutated_source)),
-            &subprocess_env,
-        ),
+        )
     }) {
-        Ok(report) => report,
+        Ok(lab) => lab,
         Err(e) => {
             eprintln!("{}", e);
-            std::process::exit(1);
+            // A broken baseline is not a mutation result; report upstream's
+            // dedicated code rather than pretending the campaign ran.
+            println!(
+                "MUTANTS_EXIT_CODE: {} ({})",
+                ExitCode::BaselineFailed as i32,
+                ExitCode::BaselineFailed.name()
+            );
+            return 1;
         }
     };
 
-    if report.total() == 0 {
+    if lab.total_mutants == 0 {
         println!("No mutations generated.");
-        return;
+        return 0;
     }
 
-    println!("Generated {} mutants", report.total());
-    for result in &report.results {
-        let status = match result.status {
-            MutantStatus::Caught => "CAUGHT",
-            MutantStatus::Survived => "SURVIVED",
-        };
-        println!("  {} - {}", result.name, status);
+    print_report(&lab);
+
+    let fail_on = args.effective_fail_on();
+    let triggered = triggered_fail_on(&lab, &fail_on);
+    if triggered.is_empty() {
+        return 0;
     }
 
-    let total = report.total();
-    let caught = report.caught();
-    let survived = total - caught;
-
-    println!();
-    println!("Mutation Testing Summary");
-    println!("========================");
-    println!(
-        "Total: {}  Caught: {} ({:.0}%)  Survived: {} ({:.0}%)",
-        total,
-        caught,
-        caught as f64 / total as f64 * 100.0,
-        survived,
-        survived as f64 / total as f64 * 100.0,
+    eprintln!();
+    eprintln!("Mutation testing failed: {}.", triggered.join(", "));
+    eprintln!(
+        "This target fails on: {}. Adjust the `fail_on` attribute of `rust_mutation_test` to change that.",
+        fail_on.iter().cloned().collect::<Vec<_>>().join(", ")
     );
+    1
+}
 
-    let survived_mutants: Vec<&MutantResult> = report.survived().collect();
-    let survived_mutants_count = survived_mutants.len();
-    if !survived_mutants.is_empty() {
-        println!();
-        println!("Survived mutations (test gaps):");
-        for result in &survived_mutants {
-            println!("  - {}", result.name);
-            for line in result.diff.lines() {
-                println!("    {}", line);
-            }
-            println!();
-        }
-    }
-
-    if survived_mutants_count > 0 && !args.allow_survivors {
-        eprintln!(
-            "Mutation testing failed: {} mutant(s) survived. \
-Set `allow_survivors = True` on `rust_mutation_test` to opt out temporarily.",
-            survived_mutants_count
-        );
-        std::process::exit(1);
-    }
+fn main() {
+    std::process::exit(run());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn make_args() -> Args {
         Args {
@@ -1155,17 +1125,39 @@ mod tests {
             mutants_config: None,
             exclude_re: Vec::new(),
             allow_survivors: false,
+            fail_on: vec!["missed".to_string(), "timeout".to_string()],
         }
     }
 
-    fn sample_file_mutant(source_path: &str) -> FileMutant {
-        FileMutant {
+    fn sample_mutant(source_path: &str) -> Mutant {
+        Mutant {
             source_path: PathBuf::from(source_path),
-            name: "replace > with <=".to_string(),
+            name: format!("{}:1:24: replace > with <=", source_path),
+            unlocated_name: format!("{}: replace > with <=", source_path),
+            genre: "BinaryOperator".to_string(),
+            span_start_line: 1,
+            span_end_line: 1,
             mutated_source: "fn f(x: i32) -> bool { x <= 0 }\n".to_string(),
             diff: "@@ -1,1 +1,1 @@\n-fn f(x: i32) -> bool { x > 0 }\n+fn f(x: i32) -> bool { x <= 0 }\n"
                 .to_string(),
         }
+    }
+
+    fn phase(phase: Phase, process_status: Exit) -> PhaseResult {
+        PhaseResult {
+            phase,
+            duration: Duration::from_millis(1),
+            process_status,
+            argv: vec!["rustc".to_string()],
+            output: "details".to_string(),
+        }
+    }
+
+    fn passing() -> Vec<PhaseResult> {
+        vec![
+            phase(Phase::Build, Exit::Success),
+            phase(Phase::Test, Exit::Success),
+        ]
     }
 
     #[test]
@@ -1252,117 +1244,159 @@ mod tests {
     }
 
     #[test]
-    fn apply_unified_diff_replaces_content() {
-        let original = "fn f(x: i32) -> bool { x > 0 }\n";
-        let diff = "--- a\n+++ b\n@@ -1,1 +1,1 @@\n-fn f(x: i32) -> bool { x > 0 }\n+fn f(x: i32) -> bool { x <= 0 }\n";
-        let mutated = apply_unified_diff(original, diff).expect("diff should apply");
-        assert_eq!(mutated, "fn f(x: i32) -> bool { x <= 0 }\n");
-    }
-
-    #[test]
-    fn parse_cargo_mutants_json_finds_mutants_array() {
-        let payload = r#"[
-            {"name":"replace > with <=","diff":"@@ -1,1 +1,1 @@\n-a\n+b\n"}
-        ]"#;
-        let parsed = parse_cargo_mutants_json(payload).expect("json should parse");
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].name, "replace > with <=");
-    }
-
-    #[test]
-    fn parse_cargo_mutants_json_accepts_entries_without_name() {
-        let payload = r#"[
-            {"genre":"FnValue","diff":"@@ -1,1 +1,1 @@\n-a\n+b\n"}
-        ]"#;
-        let parsed = parse_cargo_mutants_json(payload).expect("json should parse");
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].name, "FnValue");
-    }
-
-    #[test]
-    fn parse_cargo_mutants_json_accepts_empty_mutant_list() {
-        let parsed = parse_cargo_mutants_json("[]").expect("empty mutant list should parse");
-        assert!(parsed.is_empty());
-    }
-
-    #[test]
-    fn parse_cargo_mutants_json_rejects_non_json_output() {
-        let err =
-            parse_cargo_mutants_json("not-json").expect_err("non-json output should be rejected");
-        assert!(err.contains("Failed to parse cargo-mutants JSON output"));
-    }
-
-    #[test]
     fn baseline_compile_failure_causes_campaign_failure() {
-        let file_mutants = vec![sample_file_mutant("src/lib.rs")];
-        let result = run_mutation_campaign(&file_mutants, |_| {
-            Ok(RunOutcome::CompileFailed("compile error".to_string()))
+        let mutants = vec![sample_mutant("src/lib.rs")];
+        let result = run_mutation_campaign(&mutants, |_| {
+            Ok(vec![phase(Phase::Build, Exit::Failure(1))])
         });
         let err = result.expect_err("campaign should fail on baseline compile failure");
-        assert!(err.contains("Baseline compile failed"));
+        assert!(err.contains("Baseline compile failed"), "{}", err);
     }
 
     #[test]
     fn baseline_test_failure_causes_campaign_failure() {
-        let file_mutants = vec![sample_file_mutant("src/lib.rs")];
-        let result = run_mutation_campaign(&file_mutants, |_| {
-            Ok(RunOutcome::TestsFailed("test error".to_string()))
+        let mutants = vec![sample_mutant("src/lib.rs")];
+        let result = run_mutation_campaign(&mutants, |_| {
+            Ok(vec![
+                phase(Phase::Build, Exit::Success),
+                phase(Phase::Test, Exit::Failure(101)),
+            ])
         });
         let err = result.expect_err("campaign should fail on baseline test failure");
-        assert!(err.contains("Baseline tests failed"));
+        assert!(err.contains("Baseline tests failed"), "{}", err);
     }
 
     #[test]
-    fn mutant_compile_failure_is_counted_as_caught() {
-        let file_mutants = vec![sample_file_mutant("src/lib.rs")];
+    fn mutant_compile_failure_is_counted_as_unviable_not_caught() {
+        let mutants = vec![sample_mutant("src/lib.rs")];
         let mut outcomes = vec![
-            Ok(RunOutcome::Passed),
-            Ok(RunOutcome::CompileFailed("compile error".to_string())),
+            Ok(passing()),
+            Ok(vec![phase(Phase::Build, Exit::Failure(1))]),
         ]
         .into_iter();
 
-        let report = run_mutation_campaign(&file_mutants, |_| {
-            outcomes.next().expect("expected outcome")
-        })
-        .expect("campaign should succeed");
+        let lab = run_mutation_campaign(&mutants, |_| outcomes.next().expect("expected outcome"))
+            .expect("campaign should succeed");
 
-        assert_eq!(report.total(), 1);
-        assert_eq!(report.caught(), 1);
-        assert_eq!(report.results[0].status, MutantStatus::Caught);
+        assert_eq!(lab.total_mutants, 1);
+        assert_eq!(lab.caught, 0);
+        assert_eq!(lab.unviable, 1);
+        assert_eq!(lab.viable(), 0);
     }
 
     #[test]
-    fn mutant_pass_is_counted_as_survived() {
-        let file_mutants = vec![sample_file_mutant("src/lib.rs")];
-        let mut outcomes = vec![Ok(RunOutcome::Passed), Ok(RunOutcome::Passed)].into_iter();
+    fn mutant_test_failure_is_counted_as_caught() {
+        let mutants = vec![sample_mutant("src/lib.rs")];
+        let mut outcomes = vec![
+            Ok(passing()),
+            Ok(vec![
+                phase(Phase::Build, Exit::Success),
+                phase(Phase::Test, Exit::Failure(101)),
+            ]),
+        ]
+        .into_iter();
 
-        let report = run_mutation_campaign(&file_mutants, |_| {
-            outcomes.next().expect("expected outcome")
-        })
-        .expect("campaign should succeed");
+        let lab = run_mutation_campaign(&mutants, |_| outcomes.next().expect("expected outcome"))
+            .expect("campaign should succeed");
 
-        assert_eq!(report.total(), 1);
-        assert_eq!(report.caught(), 0);
-        assert_eq!(report.results[0].status, MutantStatus::Survived);
+        assert_eq!(lab.caught, 1);
+        assert_eq!(lab.unviable, 0);
+    }
+
+    #[test]
+    fn mutant_pass_is_counted_as_missed() {
+        let mutants = vec![sample_mutant("src/lib.rs")];
+        let mut outcomes = vec![Ok(passing()), Ok(passing())].into_iter();
+
+        let lab = run_mutation_campaign(&mutants, |_| outcomes.next().expect("expected outcome"))
+            .expect("campaign should succeed");
+
+        assert_eq!(lab.total_mutants, 1);
+        assert_eq!(lab.caught, 0);
+        assert_eq!(lab.missed, 1);
     }
 
     #[test]
     fn baseline_infrastructure_error_causes_campaign_failure() {
-        let file_mutants = vec![sample_file_mutant("src/lib.rs")];
-        let result = run_mutation_campaign(&file_mutants, |_| Err("spawn failure".to_string()));
+        let mutants = vec![sample_mutant("src/lib.rs")];
+        let result = run_mutation_campaign(&mutants, |_| Err("spawn failure".to_string()));
         let err = result.expect_err("campaign should fail on baseline infrastructure errors");
-        assert!(err.contains("Baseline infrastructure error"));
+        assert!(err.contains("Baseline infrastructure error"), "{}", err);
     }
 
     #[test]
     fn infrastructure_error_causes_campaign_failure() {
-        let file_mutants = vec![sample_file_mutant("src/lib.rs")];
-        let mut outcomes = vec![Ok(RunOutcome::Passed), Err("io failure".to_string())].into_iter();
+        let mutants = vec![sample_mutant("src/lib.rs")];
+        let mut outcomes = vec![Ok(passing()), Err("io failure".to_string())].into_iter();
 
-        let result = run_mutation_campaign(&file_mutants, |_| {
-            outcomes.next().expect("expected outcome")
-        });
+        let result =
+            run_mutation_campaign(&mutants, |_| outcomes.next().expect("expected outcome"));
         let err = result.expect_err("campaign should fail on infrastructure errors");
-        assert!(err.contains("Infrastructure error while evaluating"));
+        assert!(
+            err.contains("Infrastructure error while evaluating"),
+            "{}",
+            err
+        );
+    }
+
+    #[test]
+    fn allow_survivors_removes_missed_from_fail_on() {
+        let mut args = make_args();
+        assert!(args.effective_fail_on().contains("missed"));
+
+        args.allow_survivors = true;
+        let fail_on = args.effective_fail_on();
+        assert!(!fail_on.contains("missed"));
+        // It only drops `missed`; a timeout still fails the target.
+        assert!(fail_on.contains("timeout"));
+    }
+
+    #[test]
+    fn allow_survivors_wins_over_an_explicit_fail_on() {
+        // Starlark cannot tell an unset `fail_on` from one set to the default,
+        // so this combination is resolved rather than rejected.
+        let mut args = make_args();
+        args.fail_on = vec!["missed".to_string()];
+        args.allow_survivors = true;
+        assert!(args.effective_fail_on().is_empty());
+    }
+
+    #[test]
+    fn fail_on_only_triggers_for_outcomes_that_occurred() {
+        let mut lab = LabOutcome::new();
+        lab.add(ScenarioOutcome::new(
+            Scenario::Mutant(sample_mutant("src/lib.rs")),
+            vec![phase(Phase::Build, Exit::Failure(1))],
+        ));
+
+        let default_fail_on: BTreeSet<String> = ["missed".to_string(), "timeout".to_string()]
+            .into_iter()
+            .collect();
+        // An unviable mutant does not fail the target by default.
+        assert!(triggered_fail_on(&lab, &default_fail_on).is_empty());
+
+        let strict: BTreeSet<String> = ["unviable".to_string()].into_iter().collect();
+        assert_eq!(triggered_fail_on(&lab, &strict), vec!["1 unviable"]);
+    }
+
+    #[test]
+    fn triggered_fail_on_reports_every_matching_outcome() {
+        let mut lab = LabOutcome::new();
+        lab.add(ScenarioOutcome::new(
+            Scenario::Mutant(sample_mutant("src/lib.rs")),
+            passing(),
+        ));
+        lab.add(ScenarioOutcome::new(
+            Scenario::Mutant(sample_mutant("src/lib.rs")),
+            vec![phase(Phase::Build, Exit::Timeout)],
+        ));
+
+        let fail_on: BTreeSet<String> = ["missed".to_string(), "timeout".to_string()]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            triggered_fail_on(&lab, &fail_on),
+            vec!["1 missed".to_string(), "1 timeout".to_string()]
+        );
     }
 }

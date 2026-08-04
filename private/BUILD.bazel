@@ -5,6 +5,19 @@ load("//3rdparty/crates:defs.bzl", "aliases", "all_crate_deps")
 
 package(default_visibility = ["//visibility:public"])
 
+# Kept in one place so the binary and its unit test cannot drift apart as the
+# runner grows modules.
+RUNNER_SRCS = [
+    "mutants_json.rs",
+    "outcome.rs",
+    "runner.rs",
+]
+
+RUNNER_DEPS = [
+    "//3rdparty/crates:serde_json",
+    "@rules_rust//rust/runfiles",
+]
+
 cargo_toml_env_vars(
     name = "cargo_mutants_toml_env",
     src = "@cargo_mutants_src//:Cargo.toml",
@@ -33,12 +46,10 @@ rust_binary(
 
 rust_binary(
     name = "runner",
-    srcs = ["runner.rs"],
+    srcs = RUNNER_SRCS,
+    crate_root = "runner.rs",
     edition = "2021",
-    deps = [
-        "//3rdparty/crates:serde_json",
-        "@rules_rust//rust/runfiles",
-    ],
+    deps = RUNNER_DEPS,
 )
 
 rust_binary(
@@ -49,13 +60,10 @@ rust_binary(
 
 rust_test(
     name = "runner_unit_test",
-    srcs = ["runner.rs"],
+    srcs = RUNNER_SRCS,
     crate_root = "runner.rs",
     edition = "2021",
-    deps = [
-        "//3rdparty/crates:serde_json",
-        "@rules_rust//rust/runfiles",
-    ],
+    deps = RUNNER_DEPS,
 )
 
 rust_test(

@@ -18,20 +18,40 @@ Primary API docs are in [`defs.bzl`](./defs.bzl) and generated site docs
 4. Stages crate sources and compile-time input files.
 5. Runs a baseline compile+test.
 6. Runs compile+test for each mutant.
-7. Reports mutants as `CAUGHT` or `SURVIVED`.
+7. Scores each mutant using cargo-mutants' outcome taxonomy.
 
-Status meanings:
+## Outcomes
 
-- `CAUGHT`: mutant fails to compile or tests fail.
-- `SURVIVED`: mutant compiles and tests pass.
-- Baseline/infrastructure failures fail the Bazel test immediately.
+| Outcome    | Meaning                                                 |
+| ---------- | ------------------------------------------------------- |
+| `CAUGHT`   | The mutant compiled and the tests failed.                |
+| `MISSED`   | The mutant compiled and the tests passed — a test gap.   |
+| `UNVIABLE` | The mutant did not compile. Excluded from the score.     |
+| `TIMEOUT`  | The build or the tests exceeded their timeout.           |
+| `SUCCESS`  | A non-mutant scenario succeeded.                         |
+| `FAILURE`  | An outcome that fit none of the above; should be rare.   |
 
-Current behavior:
+An **unviable** mutant is deliberately not counted as caught. Failing to
+compile says nothing about whether the tests would have noticed the behaviour
+change, so counting it would make a crate look better the more of its mutants
+fail to build. The score is reported over viable mutants only, with the
+denominator printed.
 
-- By default, any survived mutant fails the Bazel target.
-- Set `allow_survivors = True` to report survivors without failing the target.
+Current behaviour:
+
+- `fail_on` selects which outcomes fail the Bazel target. The default,
+  `["missed", "timeout"]`, fails on surviving mutants and on timeouts and
+  tolerates unviable ones.
+- Baseline and infrastructure failures fail the Bazel test immediately; they
+  are not mutation results.
+- Every run prints `MUTANTS_EXIT_CODE`, the exit code cargo-mutants itself
+  would have returned. Bazel only understands pass/fail, so this is how CI can
+  tell "found problems" (2) from "timeout" (3) from "baseline failed" (4).
 - If mutation generation produces zero mutants, the Bazel target succeeds and
   prints `No mutations generated.`.
+
+See [`CHANGELOG.md`](./CHANGELOG.md) if you are upgrading from a release that
+scored unviable mutants as caught.
 
 ## Setup
 
@@ -83,10 +103,29 @@ Mutation enumeration uses
 `mutants_config = "path/to/mutants.toml"` is forwarded as
 `cargo mutants --config <path>`.
 
-`allow_survivors = True` changes survivor handling:
+`fail_on` selects which outcomes fail the Bazel target:
 
-- Default (`False`): if any mutant survives, the Bazel test fails.
-- `True`: survivors are still reported, but the Bazel test exits successfully.
+```python
+rust_mutation_test(
+    name = "my_lib_mutation_test",
+    crate = ":my_lib",
+    # Also fail when a mutant does not compile.
+    fail_on = ["missed", "timeout", "unviable"],
+)
+```
+
+Accepted values are `missed`, `timeout`, `unviable`, `failure`, `caught` and
+`success`. The default is `["missed", "timeout"]`.
+
+`allow_survivors = True` is the deprecated spelling of "remove `missed` from
+`fail_on`". Starlark cannot distinguish an unset `fail_on` from one set to its
+default, so when both are given `allow_survivors` wins.
+
+`exclude_re` is forwarded to `cargo mutants --exclude-re`. Note that
+cargo-mutants matches it against a mutant name whose path is a bare basename
+(`lib.rs:2:5: ...`), because `--Zmutate-file` roots the tree at the mutated
+file's own directory. A pattern anchored on a workspace-relative path can
+therefore never match, even though the runner rewrites the names it prints.
 
 ## Tooling Model
 
@@ -100,17 +139,26 @@ Mutation enumeration uses
 ## Output Example
 
 ```text
+Generating mutants with cargo-mutants...
 Running baseline compile+test...
-Generated 5 mutants
-  mutant_0_src/lib.rs_binop - CAUGHT
-  mutant_1_src/lib.rs_binop - SURVIVED
+Generated 4 mutants
+  test/unviable/lib.rs:13:9: replace NotDefault::value -> i32 with 0 - CAUGHT
+  test/unviable/lib.rs:13:9: replace NotDefault::value -> i32 with 1 - CAUGHT
+  test/unviable/lib.rs:13:9: replace NotDefault::value -> i32 with -1 - CAUGHT
+  test/unviable/lib.rs:18:5: replace make -> NotDefault with Default::default() - UNVIABLE
 
 Mutation Testing Summary
 ========================
-Total: 5  Caught: 4 (80%)  Survived: 1 (20%)
+4 mutants tested: 3 caught, 1 unviable
+Caught 3 of 3 viable mutants (100%); 1 unviable excluded
+
+Unviable mutants (did not compile; excluded from the score):
+  - test/unviable/lib.rs:18:5: replace make -> NotDefault with Default::default()
+
+MUTANTS_EXIT_CODE: 0 (Success)
 ```
 
-For survivors, a unified diff is printed for each surviving mutant.
+For missed mutants, a unified diff is printed for each one.
 
 ## Local Development
 

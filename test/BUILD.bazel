@@ -61,6 +61,33 @@ rust_mutation_test(
 )
 
 rust_library(
+    name = "unviable_example",
+    srcs = ["unviable/lib.rs"],
+    edition = "2021",
+    lint_config = ":mutation_fixture_lints",
+)
+
+# Default `fail_on`: the unviable mutant must not fail the target.
+rust_mutation_test(
+    name = "unviable_example_mutation_test",
+    size = "small",
+    crate = ":unviable_example",
+)
+
+# `unviable` added to `fail_on`: the same mutant must now fail the target.
+rust_mutation_test(
+    name = "unviable_strict_example_mutation_test",
+    size = "small",
+    crate = ":unviable_example",
+    fail_on = [
+        "missed",
+        "timeout",
+        "unviable",
+    ],
+    tags = ["manual"],
+)
+
+rust_library(
     name = "compile_data_example",
     srcs = ["compile_data/lib.rs"],
     compile_data = ["compile_data/message.txt"],
@@ -184,6 +211,16 @@ rust_mutation_test(
     size = "small",
     crate = ":failing_baseline_example",
     tags = ["manual"],
+)
+
+sh_test(
+    name = "unviable_taxonomy_test",
+    size = "small",
+    srcs = ["unviable_taxonomy_test.sh"],
+    data = [
+        ":unviable_example_mutation_test",
+        ":unviable_strict_example_mutation_test",
+    ],
 )
 
 sh_test(

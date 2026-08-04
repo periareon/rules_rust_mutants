@@ -15,14 +15,14 @@ if [[ "${status}" -ne 0 ]]; then
   exit 1
 fi
 
-if ! grep -q "SURVIVED" <<<"${output}"; then
-  echo "Expected at least one survived mutant in output."
+if ! grep -q "MISSED" <<<"${output}"; then
+  echo "Expected at least one missed (surviving) mutant in output."
   echo "${output}"
   exit 1
 fi
 
-if ! grep -q "Survived mutations (test gaps):" <<<"${output}"; then
-  echo "Expected survived mutation details to be printed."
+if ! grep -q "Missed mutants" <<<"${output}"; then
+  echo "Expected missed mutation details to be printed."
   echo "${output}"
   exit 1
 fi

@@ -31,6 +31,18 @@ load(
 # crate-root path inside the per-mutant temp directory.
 _CRATE_ROOT_PLACEHOLDER = "__MUTATION_CRATE_ROOT__"
 
+# Mutation outcomes accepted by the `fail_on` attribute. These match
+# cargo-mutants' `SummaryOutcome` variants; keep in sync with `FAIL_ON_KEYS`
+# in runner.rs.
+_FAIL_ON_VALUES = [
+    "missed",
+    "timeout",
+    "unviable",
+    "failure",
+    "caught",
+    "success",
+]
+
 def _rlocationpath(file, workspace_name):
     if file.short_path.startswith("../"):
         return file.short_path[len("../"):]
@@ -263,6 +275,14 @@ def _rust_mutation_test_impl(ctx):
         args_content.add("--mutants-config", ctx.file.mutants_config.short_path)
     for pattern in ctx.attr.exclude_re:
         args_content.add("--exclude-re", pattern)
+    for outcome in ctx.attr.fail_on:
+        if outcome not in _FAIL_ON_VALUES:
+            fail("Invalid `fail_on` value {} on {}; expected one of {}".format(
+                repr(outcome),
+                ctx.label,
+                ", ".join([repr(value) for value in _FAIL_ON_VALUES]),
+            ))
+        args_content.add("--fail-on", outcome)
     if ctx.attr.allow_survivors:
         args_content.add("--allow-survivors")
     ctx.actions.write(args_file, args_content)
@@ -316,9 +336,15 @@ Mutation testing for a Rust library crate.
    pipeline (`collect_inputs + construct_arguments`).
 3. Runs baseline and per-mutant compile+test cycles against inline `#[cfg(test)]`
    tests from the crate.
-4. Fails if any mutant survives (unless `allow_survivors = True`).
-5. Succeeds and prints `No mutations generated.` when enumeration yields zero
+4. Scores each mutant with cargo-mutants' taxonomy: `CAUGHT`, `MISSED`,
+   `UNVIABLE` (did not compile, and excluded from the score), `TIMEOUT`,
+   `SUCCESS` or `FAILURE`.
+5. Fails the Bazel target when any outcome named in `fail_on` occurred.
+6. Succeeds and prints `No mutations generated.` when enumeration yields zero
    mutants.
+
+Every run prints `MUTANTS_EXIT_CODE`, the exit code cargo-mutants itself would
+have returned, since Bazel can only report pass/fail.
 
 Mutation enumeration mode:
 
@@ -344,8 +370,10 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
     attrs = {
         "allow_survivors": attr.bool(
             default = False,
-            doc = "If True, survived mutants are reported but do not fail the test. " +
-                  "Default is False (survivors fail).",
+            doc = "Deprecated: use `fail_on` instead. If True, removes `\"missed\"` from " +
+                  "`fail_on`, so surviving mutants are reported but do not fail the test. " +
+                  "Starlark cannot distinguish an unset `fail_on` from one set to its " +
+                  "default, so when both are given `allow_survivors` wins.",
         ),
         "crate": attr.label(
             mandatory = True,
@@ -355,7 +383,19 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
         ),
         "exclude_re": attr.string_list(
             doc = "Regular expression patterns to exclude mutants. " +
-                  "Each pattern is forwarded as `cargo mutants --exclude-re <pattern>`.",
+                  "Each pattern is forwarded as `cargo mutants --exclude-re <pattern>`. " +
+                  "Note that cargo-mutants matches these against a mutant name whose path " +
+                  "is a bare basename (`lib.rs:2:5: ...`), because `--Zmutate-file` roots " +
+                  "the tree at the mutated file's own directory. A pattern anchored on a " +
+                  "workspace-relative path can therefore never match.",
+        ),
+        "fail_on": attr.string_list(
+            default = ["missed", "timeout"],
+            doc = "Mutation outcomes that make this target fail. Accepted values are " +
+                  "`missed`, `timeout`, `unviable`, `failure`, `caught` and `success`, " +
+                  "matching cargo-mutants' outcome taxonomy. The default fails on " +
+                  "surviving mutants and on timeouts, and tolerates mutants that do not " +
+                  "compile (`unviable`), since those say nothing about test quality.",
         ),
         "mutants_config": attr.label(
             allow_single_file = [".toml"],
