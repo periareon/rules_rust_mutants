@@ -126,6 +126,13 @@ pub struct Mutant {
     pub span_start_line: usize,
     /// Last line of the mutated span, 1-based inclusive.
     pub span_end_line: usize,
+    /// First column of the mutated span, 1-based.
+    pub span_start_column: usize,
+    /// Last column of the mutated span, 1-based.
+    pub span_end_column: usize,
+    /// The change alone, with no path or location prefix, e.g.
+    /// `replace add -> i32 with 0`. This is what GitHub annotations show.
+    pub description: String,
     /// Full text of the source file with the mutation applied.
     pub mutated_source: String,
     /// The unified diff, with paths rewritten to be workspace-relative.
@@ -508,6 +515,9 @@ mod tests {
             genre: "FnValue".to_string(),
             span_start_line: 2,
             span_end_line: 2,
+            span_start_column: 5,
+            span_end_column: 10,
+            description: "replace add -> i32 with 0".to_string(),
             mutated_source: String::new(),
             diff: String::new(),
         }

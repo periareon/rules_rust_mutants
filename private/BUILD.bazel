@@ -10,10 +10,14 @@ package(default_visibility = ["//visibility:public"])
 RUNNER_SRCS = [
     "mutants_json.rs",
     "outcome.rs",
+    "process.rs",
+    "report.rs",
     "runner.rs",
 ]
 
 RUNNER_DEPS = [
+    "//3rdparty/crates:jiff",
+    "//3rdparty/crates:nix",
     "//3rdparty/crates:serde_json",
     "@rules_rust//rust/runfiles",
 ]

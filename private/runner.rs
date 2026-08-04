@@ -7,23 +7,32 @@
 
 mod mutants_json;
 mod outcome;
+mod process;
+mod report;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mutants_json::{
     apply_unified_diff, parse_mutants_json, rewrite_diff_paths, rewrite_mutant_name,
     unlocated_name, verify_mutation_confined,
 };
 use outcome::{
-    Exit, ExitCode, LabOutcome, Mutant, Phase, PhaseResult, Scenario, ScenarioOutcome,
-    SummaryOutcome,
+    ExitCode, LabOutcome, Mutant, Phase, PhaseResult, Scenario, ScenarioOutcome, SummaryOutcome,
 };
+use process::{run_with_timeout, TimeoutOptions, Timeouts};
+use report::Output;
+
+/// Safety margin subtracted from Bazel's `TEST_TIMEOUT`.
+///
+/// Being SIGKILLed by Bazel produces no report at all, so we stop starting new
+/// scenarios early enough to print one and write the artifacts.
+const DEADLINE_MARGIN: Duration = Duration::from_secs(15);
 
 // This must match `_CRATE_ROOT_PLACEHOLDER` in mutation_test.bzl.
 const CRATE_ROOT_PLACEHOLDER: &str = "__MUTATION_CRATE_ROOT__";
@@ -72,6 +81,7 @@ struct Args {
     exclude_re: Vec<String>,
     allow_survivors: bool,
     fail_on: Vec<String>,
+    timeouts: TimeoutOptions,
 }
 
 impl Args {
@@ -115,6 +125,7 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
     let mut exclude_re = Vec::new();
     let mut allow_survivors = false;
     let mut fail_on = Vec::new();
+    let mut timeouts = TimeoutOptions::default();
 
     let mut i = 0;
     while i < raw.len() {
@@ -177,6 +188,31 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
             "--fail-on" => {
                 fail_on.push(next_arg_value(raw, &mut i, "--fail-on"));
             }
+            "--test-timeout-secs" => {
+                timeouts.test_timeout =
+                    Some(parse_duration_arg(raw, &mut i, "--test-timeout-secs"));
+            }
+            "--build-timeout-secs" => {
+                timeouts.build_timeout =
+                    Some(parse_duration_arg(raw, &mut i, "--build-timeout-secs"));
+            }
+            "--minimum-test-timeout-secs" => {
+                timeouts.minimum_test_timeout =
+                    parse_duration_arg(raw, &mut i, "--minimum-test-timeout-secs");
+            }
+            "--timeout-multiplier" => {
+                let raw_value = next_arg_value(raw, &mut i, "--timeout-multiplier");
+                timeouts.timeout_multiplier = match raw_value.parse::<f64>() {
+                    Ok(value) if value > 0.0 && value.is_finite() => value,
+                    _ => {
+                        eprintln!(
+                            "--timeout-multiplier must be a positive number, got '{}'",
+                            raw_value
+                        );
+                        std::process::exit(ExitCode::Usage as i32);
+                    }
+                };
+            }
             "--allow-survivors" => {
                 allow_survivors = true;
             }
@@ -224,6 +260,21 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
         exclude_re,
         allow_survivors,
         fail_on,
+        timeouts,
+    }
+}
+
+fn parse_duration_arg(raw: &[String], i: &mut usize, flag: &str) -> Duration {
+    let value = next_arg_value(raw, i, flag);
+    match value.parse::<f64>() {
+        Ok(secs) if secs >= 0.0 && secs.is_finite() => Duration::from_secs_f64(secs),
+        _ => {
+            eprintln!(
+                "{} must be a non-negative number of seconds, got '{}'",
+                flag, value
+            );
+            std::process::exit(ExitCode::Usage as i32);
+        }
     }
 }
 
@@ -266,23 +317,6 @@ fn load_args_from_argv0() -> Option<Args> {
 
 /// Counter for unique temp directories
 static MUTANT_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-fn exit_from_status(status: std::process::ExitStatus) -> Exit {
-    if let Some(code) = status.code() {
-        if code == 0 {
-            return Exit::Success;
-        }
-        return Exit::Failure(code);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        if let Some(signal) = status.signal() {
-            return Exit::Signalled(signal);
-        }
-    }
-    Exit::Other
-}
 
 fn format_streams(stdout: &[u8], stderr: &[u8]) -> String {
     let stdout = String::from_utf8_lossy(stdout);
@@ -642,6 +676,12 @@ fn collect_mutants_with_cargo_mutants(
             )
             .map_err(|e| format!("Mutation {} was applied incorrectly: {}", name, e))?;
 
+            // The change alone, with the `path: ` prefix stripped back off.
+            let description = unlocated
+                .strip_prefix(&format!("{}: ", display))
+                .unwrap_or(&unlocated)
+                .to_string();
+
             mutants.push(Mutant {
                 source_path: source_path.clone(),
                 name,
@@ -649,6 +689,9 @@ fn collect_mutants_with_cargo_mutants(
                 genre: raw.genre,
                 span_start_line: raw.span_start_line,
                 span_end_line: raw.span_end_line,
+                span_start_column: raw.span_start_column,
+                span_end_column: raw.span_end_column,
+                description,
                 mutated_source,
                 diff,
             });
@@ -703,22 +746,63 @@ fn describe_baseline_failure(baseline: &ScenarioOutcome) -> String {
     format!("Baseline did not succeed: {:?}", baseline.summary())
 }
 
-fn run_mutation_campaign<F>(mutants: &[Mutant], mut execute: F) -> Result<LabOutcome, String>
+/// Everything the campaign produced, including mutants it never got to.
+struct CampaignOutput {
+    lab: LabOutcome,
+    /// Mutants skipped because Bazel's test deadline was approaching. These
+    /// are neither caught nor missed; reporting them as either would be a lie.
+    not_run: Vec<Mutant>,
+}
+
+/// How much time to keep in reserve before starting another scenario.
+///
+/// Derived from what the baseline actually cost, since that is the best
+/// available estimate of one scenario.
+fn scenario_reserve(baseline: &ScenarioOutcome) -> Duration {
+    let baseline_total: Duration = baseline.phase_results.iter().map(|pr| pr.duration).sum();
+    baseline_total.mul_f64(1.5) + Duration::from_secs(5)
+}
+
+fn run_mutation_campaign<F>(
+    mutants: &[Mutant],
+    timeout_options: &TimeoutOptions,
+    deadline: Option<Instant>,
+    mut execute: F,
+) -> Result<CampaignOutput, String>
 where
-    F: FnMut(Option<&Mutant>) -> Result<Vec<PhaseResult>, String>,
+    F: FnMut(Option<&Mutant>, usize, Timeouts) -> Result<Vec<PhaseResult>, String>,
 {
-    let baseline_phases =
-        execute(None).map_err(|e| format!("Baseline infrastructure error: {}", e))?;
+    let baseline_timeouts = Timeouts::for_baseline(timeout_options);
+    let baseline_phases = execute(None, 0, baseline_timeouts)
+        .map_err(|e| format!("Baseline infrastructure error: {}", e))?;
     let baseline = ScenarioOutcome::new(Scenario::Baseline, baseline_phases);
     if baseline.summary() != SummaryOutcome::Success {
         return Err(describe_baseline_failure(&baseline));
     }
 
+    // Mutant timeouts are scaled from how long the baseline tests took, so
+    // this can only be computed once the baseline has run.
+    let mutant_timeouts = Timeouts::from_baseline(
+        baseline.phase_result(Phase::Test).map(|pr| pr.duration),
+        timeout_options,
+    );
+    let reserve = scenario_reserve(&baseline);
+
     let mut lab = LabOutcome::new();
     lab.add(baseline);
 
-    for mutant in mutants {
-        let phases = execute(Some(mutant)).map_err(|e| {
+    let mut not_run = Vec::new();
+    for (index, mutant) in mutants.iter().enumerate() {
+        if let Some(deadline) = deadline {
+            if Instant::now() + reserve > deadline {
+                // Stop cleanly rather than letting Bazel SIGKILL us partway
+                // through, which would produce no report at all.
+                not_run.extend_from_slice(&mutants[index..]);
+                break;
+            }
+        }
+
+        let phases = execute(Some(mutant), index + 1, mutant_timeouts).map_err(|e| {
             format!(
                 "Infrastructure error while evaluating {}: {}",
                 mutant.name, e
@@ -730,7 +814,35 @@ where
         ));
     }
 
-    Ok(lab)
+    Ok(CampaignOutput { lab, not_run })
+}
+
+/// Read whatever was appended to `path` after `offset` bytes.
+///
+/// The scenario log accumulates both phases, so each phase reports only its
+/// own slice of it.
+fn read_log_from(path: &Path, offset: u64) -> String {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) => return format!("(could not read log {}: {})", path.display(), e),
+    };
+    if file.seek(SeekFrom::Start(offset)).is_err() {
+        return String::new();
+    }
+    let mut buffer = Vec::new();
+    if let Err(e) = file.read_to_end(&mut buffer) {
+        return format!("(could not read log {}: {})", path.display(), e);
+    }
+    let text = String::from_utf8_lossy(&buffer).into_owned();
+    if text.trim().is_empty() {
+        "no output".to_string()
+    } else {
+        text
+    }
+}
+
+fn log_len(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -742,6 +854,8 @@ fn run_scenario(
     input_files: &HashMap<PathBuf, Vec<u8>>,
     mutation: Option<(&Path, &str)>,
     base_env: &HashMap<OsString, OsString>,
+    timeouts: Timeouts,
+    log_path: &Path,
 ) -> Result<Vec<PhaseResult>, String> {
     if let Some((source_path, _)) = mutation {
         if !input_files.contains_key(source_path) {
@@ -793,19 +907,18 @@ fn run_scenario(
             .envs(rustc_env)
             .env("CARGO_MANIFEST_DIR", manifest_dir);
 
+        let build_offset = log_len(log_path);
         let build_start = Instant::now();
-        let compile = compile_cmd
-            .output()
-            .map_err(|e| format!("Failed to run rustc: {}", e))?;
+        let build_exit = run_with_timeout(&mut compile_cmd, timeouts.build, log_path)?;
         phases.push(PhaseResult {
             phase: Phase::Build,
             duration: build_start.elapsed(),
-            process_status: exit_from_status(compile.status),
+            process_status: build_exit,
             argv: compile_argv,
-            output: format_streams(&compile.stdout, &compile.stderr),
+            output: read_log_from(log_path, build_offset),
         });
 
-        if !compile.status.success() {
+        if !build_exit.is_success() {
             return Ok(phases);
         }
 
@@ -814,17 +927,17 @@ fn run_scenario(
             "--test-threads=1".to_string(),
         ];
         let mut test_cmd = Command::new(&output_path);
+        configure_command_env(&mut test_cmd, base_env).arg("--test-threads=1");
+
+        let test_offset = log_len(log_path);
         let test_start = Instant::now();
-        let test = configure_command_env(&mut test_cmd, base_env)
-            .arg("--test-threads=1")
-            .output()
-            .map_err(|e| format!("Failed to run test: {}", e))?;
+        let test_exit = run_with_timeout(&mut test_cmd, timeouts.test, log_path)?;
         phases.push(PhaseResult {
             phase: Phase::Test,
             duration: test_start.elapsed(),
-            process_status: exit_from_status(test.status),
+            process_status: test_exit,
             argv: test_argv,
-            output: format_streams(&test.stdout, &test.stderr),
+            output: read_log_from(log_path, test_offset),
         });
 
         Ok(phases)
@@ -976,6 +1089,19 @@ fn triggered_fail_on(lab: &LabOutcome, fail_on: &BTreeSet<String>) -> Vec<String
         .collect()
 }
 
+/// When Bazel will kill this test, less a margin.
+///
+/// `TEST_TIMEOUT` is set by Bazel from the target's `timeout`/`size`. Being
+/// SIGKILLed produces no report, so we stop short and say what was skipped.
+fn bazel_deadline() -> Option<Instant> {
+    let secs: f64 = std::env::var("TEST_TIMEOUT").ok()?.trim().parse().ok()?;
+    if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    let budget = Duration::from_secs_f64(secs);
+    Some(Instant::now() + budget.saturating_sub(DEADLINE_MARGIN))
+}
+
 fn run() -> i32 {
     ensure_external_symlink();
     let args = load_args_from_env()
@@ -1052,19 +1178,33 @@ fn run() -> i32 {
         }
     };
 
+    let output = bail!(Output::create(&preferred_temp_dir()));
+    let deadline = bazel_deadline();
+
     println!("Running baseline compile+test...");
-    let lab = match run_mutation_campaign(&mutants, |mutation| {
-        run_scenario(
-            &args.rustc,
-            &params,
-            &rustc_env,
-            &args.crate_root,
-            &input_files,
-            mutation.map(|m| (m.source_path.as_path(), m.mutated_source.as_str())),
-            &subprocess_env,
-        )
-    }) {
-        Ok(lab) => lab,
+    let campaign = match run_mutation_campaign(
+        &mutants,
+        &args.timeouts,
+        deadline,
+        |mutation, index, timeouts| {
+            let label = match mutation {
+                Some(mutant) => mutant.name.as_str(),
+                None => "baseline",
+            };
+            run_scenario(
+                &args.rustc,
+                &params,
+                &rustc_env,
+                &args.crate_root,
+                &input_files,
+                mutation.map(|m| (m.source_path.as_path(), m.mutated_source.as_str())),
+                &subprocess_env,
+                timeouts,
+                &output.scenario_log(index, label),
+            )
+        },
+    ) {
+        Ok(campaign) => campaign,
         Err(e) => {
             eprintln!("{}", e);
             // A broken baseline is not a mutation result; report upstream's
@@ -1077,13 +1217,32 @@ fn run() -> i32 {
             return 1;
         }
     };
+    let CampaignOutput { lab, not_run } = campaign;
 
-    if lab.total_mutants == 0 {
+    if lab.total_mutants == 0 && not_run.is_empty() {
         println!("No mutations generated.");
         return 0;
     }
 
     print_report(&lab);
+    if !not_run.is_empty() {
+        println!();
+        println!(
+            "WARNING: {} mutant(s) were not run because the Bazel test timeout was approaching.",
+            not_run.len()
+        );
+        println!(
+            "  Raise `timeout`/`size` on this target, or shard it with `shard_count`, for full coverage."
+        );
+    }
+
+    if let Err(e) = output.finish(&lab, &not_run, lab.exit_code()) {
+        // Failing to write artifacts must not change the mutation verdict.
+        eprintln!("WARNING: failed to write mutants.out artifacts: {}", e);
+    } else if output.collected_by_bazel {
+        println!();
+        println!("Wrote mutants.out to the test outputs (test.outputs/outputs.zip).");
+    }
 
     let fail_on = args.effective_fail_on();
     let triggered = triggered_fail_on(&lab, &fail_on);
@@ -1107,6 +1266,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use outcome::Exit;
     use std::time::Duration;
 
     fn make_args() -> Args {
@@ -1126,6 +1286,7 @@ mod tests {
             exclude_re: Vec::new(),
             allow_survivors: false,
             fail_on: vec!["missed".to_string(), "timeout".to_string()],
+            timeouts: TimeoutOptions::default(),
         }
     }
 
@@ -1137,6 +1298,9 @@ mod tests {
             genre: "BinaryOperator".to_string(),
             span_start_line: 1,
             span_end_line: 1,
+            span_start_column: 24,
+            span_end_column: 29,
+            description: "replace > with <=".to_string(),
             mutated_source: "fn f(x: i32) -> bool { x <= 0 }\n".to_string(),
             diff: "@@ -1,1 +1,1 @@\n-fn f(x: i32) -> bool { x > 0 }\n+fn f(x: i32) -> bool { x <= 0 }\n"
                 .to_string(),
@@ -1243,26 +1407,38 @@ mod tests {
         assert_eq!(rendered[1], "--crate-name=my_crate");
     }
 
+    /// Run a campaign with no deadline and default timeouts.
+    fn campaign<F>(mutants: &[Mutant], execute: F) -> Result<CampaignOutput, String>
+    where
+        F: FnMut(Option<&Mutant>, usize, Timeouts) -> Result<Vec<PhaseResult>, String>,
+    {
+        run_mutation_campaign(mutants, &TimeoutOptions::default(), None, execute)
+    }
+
     #[test]
     fn baseline_compile_failure_causes_campaign_failure() {
         let mutants = vec![sample_mutant("src/lib.rs")];
-        let result = run_mutation_campaign(&mutants, |_| {
+        let result = campaign(&mutants, |_, _, _| {
             Ok(vec![phase(Phase::Build, Exit::Failure(1))])
         });
-        let err = result.expect_err("campaign should fail on baseline compile failure");
+        let err = result
+            .err()
+            .expect("campaign should fail on baseline compile failure");
         assert!(err.contains("Baseline compile failed"), "{}", err);
     }
 
     #[test]
     fn baseline_test_failure_causes_campaign_failure() {
         let mutants = vec![sample_mutant("src/lib.rs")];
-        let result = run_mutation_campaign(&mutants, |_| {
+        let result = campaign(&mutants, |_, _, _| {
             Ok(vec![
                 phase(Phase::Build, Exit::Success),
                 phase(Phase::Test, Exit::Failure(101)),
             ])
         });
-        let err = result.expect_err("campaign should fail on baseline test failure");
+        let err = result
+            .err()
+            .expect("campaign should fail on baseline test failure");
         assert!(err.contains("Baseline tests failed"), "{}", err);
     }
 
@@ -1275,8 +1451,11 @@ mod tests {
         ]
         .into_iter();
 
-        let lab = run_mutation_campaign(&mutants, |_| outcomes.next().expect("expected outcome"))
-            .expect("campaign should succeed");
+        let lab = campaign(&mutants, |_, _, _| {
+            outcomes.next().expect("expected outcome")
+        })
+        .expect("campaign should succeed")
+        .lab;
 
         assert_eq!(lab.total_mutants, 1);
         assert_eq!(lab.caught, 0);
@@ -1296,8 +1475,11 @@ mod tests {
         ]
         .into_iter();
 
-        let lab = run_mutation_campaign(&mutants, |_| outcomes.next().expect("expected outcome"))
-            .expect("campaign should succeed");
+        let lab = campaign(&mutants, |_, _, _| {
+            outcomes.next().expect("expected outcome")
+        })
+        .expect("campaign should succeed")
+        .lab;
 
         assert_eq!(lab.caught, 1);
         assert_eq!(lab.unviable, 0);
@@ -1308,8 +1490,11 @@ mod tests {
         let mutants = vec![sample_mutant("src/lib.rs")];
         let mut outcomes = vec![Ok(passing()), Ok(passing())].into_iter();
 
-        let lab = run_mutation_campaign(&mutants, |_| outcomes.next().expect("expected outcome"))
-            .expect("campaign should succeed");
+        let lab = campaign(&mutants, |_, _, _| {
+            outcomes.next().expect("expected outcome")
+        })
+        .expect("campaign should succeed")
+        .lab;
 
         assert_eq!(lab.total_mutants, 1);
         assert_eq!(lab.caught, 0);
@@ -1319,8 +1504,10 @@ mod tests {
     #[test]
     fn baseline_infrastructure_error_causes_campaign_failure() {
         let mutants = vec![sample_mutant("src/lib.rs")];
-        let result = run_mutation_campaign(&mutants, |_| Err("spawn failure".to_string()));
-        let err = result.expect_err("campaign should fail on baseline infrastructure errors");
+        let result = campaign(&mutants, |_, _, _| Err("spawn failure".to_string()));
+        let err = result
+            .err()
+            .expect("campaign should fail on baseline infrastructure errors");
         assert!(err.contains("Baseline infrastructure error"), "{}", err);
     }
 
@@ -1329,14 +1516,99 @@ mod tests {
         let mutants = vec![sample_mutant("src/lib.rs")];
         let mut outcomes = vec![Ok(passing()), Err("io failure".to_string())].into_iter();
 
-        let result =
-            run_mutation_campaign(&mutants, |_| outcomes.next().expect("expected outcome"));
-        let err = result.expect_err("campaign should fail on infrastructure errors");
+        let result = campaign(&mutants, |_, _, _| {
+            outcomes.next().expect("expected outcome")
+        });
+        let err = result
+            .err()
+            .expect("campaign should fail on infrastructure errors");
         assert!(
             err.contains("Infrastructure error while evaluating"),
             "{}",
             err
         );
+    }
+
+    #[test]
+    fn mutant_timeouts_are_derived_from_the_baseline_test_duration() {
+        let mutants = vec![sample_mutant("src/lib.rs")];
+        let mut seen: Vec<Timeouts> = Vec::new();
+        let mut outcomes = vec![
+            Ok(vec![
+                phase(Phase::Build, Exit::Success),
+                PhaseResult {
+                    phase: Phase::Test,
+                    duration: Duration::from_secs(10),
+                    process_status: Exit::Success,
+                    argv: vec!["test".to_string()],
+                    output: String::new(),
+                },
+            ]),
+            Ok(passing()),
+        ]
+        .into_iter();
+
+        run_mutation_campaign(
+            &mutants,
+            &TimeoutOptions::default(),
+            None,
+            |_, _, timeouts| {
+                seen.push(timeouts);
+                outcomes.next().expect("expected outcome")
+            },
+        )
+        .expect("campaign should succeed");
+
+        // The baseline itself is not timed out; the mutant gets 10s * 5.
+        assert_eq!(seen[0].test, None);
+        assert_eq!(seen[1].test, Some(Duration::from_secs(50)));
+    }
+
+    #[test]
+    fn scenarios_are_indexed_so_their_logs_do_not_collide() {
+        let mutants = vec![sample_mutant("src/lib.rs"), sample_mutant("src/lib.rs")];
+        let mut indices = Vec::new();
+        campaign(&mutants, |_, index, _| {
+            indices.push(index);
+            Ok(passing())
+        })
+        .expect("campaign should succeed");
+        assert_eq!(indices, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn an_expired_deadline_records_mutants_as_not_run() {
+        let mutants = vec![sample_mutant("src/lib.rs"), sample_mutant("src/other.rs")];
+        // Already in the past, so no mutant should start.
+        let deadline = Instant::now() - Duration::from_secs(1);
+        let campaign = run_mutation_campaign(
+            &mutants,
+            &TimeoutOptions::default(),
+            Some(deadline),
+            |_, _, _| Ok(passing()),
+        )
+        .expect("the baseline still runs");
+
+        // Not scored as missed: we never ran them, and calling them either
+        // caught or missed would be a lie.
+        assert_eq!(campaign.lab.total_mutants, 0);
+        assert_eq!(campaign.not_run.len(), 2);
+    }
+
+    #[test]
+    fn a_distant_deadline_runs_every_mutant() {
+        let mutants = vec![sample_mutant("src/lib.rs"), sample_mutant("src/other.rs")];
+        let deadline = Instant::now() + Duration::from_secs(3600);
+        let campaign = run_mutation_campaign(
+            &mutants,
+            &TimeoutOptions::default(),
+            Some(deadline),
+            |_, _, _| Ok(passing()),
+        )
+        .expect("campaign should succeed");
+
+        assert_eq!(campaign.lab.total_mutants, 2);
+        assert!(campaign.not_run.is_empty());
     }
 
     #[test]

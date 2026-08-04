@@ -61,6 +61,33 @@ the output for `SURVIVED` needs updating.
   on a workspace-relative path can never match. Use path-based filtering
   attributes rather than `exclude_re` for that.
 
+- **Timeouts.** There was previously no timeout of any kind: a mutant that
+  introduced an infinite loop hung until Bazel killed the whole target, with no
+  report produced. Mutants now get a test timeout of
+  `max(minimum_test_timeout_secs, ceil(baseline × timeout_multiplier))`,
+  matching upstream's formula and its defaults (20s floor, 5.0 multiplier).
+  The whole process *group* is killed, so a mutant that spawns children cannot
+  leak them. New attributes: `test_timeout_secs`, `build_timeout_secs`,
+  `minimum_test_timeout_secs`, `timeout_multiplier`.
+
+  There is deliberately no auto-derived *build* timeout, matching upstream:
+  build times vary too much between machines to scale from one measurement.
+- **Bazel deadline awareness.** The runner reads `TEST_TIMEOUT` and stops
+  starting new scenarios shortly before Bazel would SIGKILL it, so a run that
+  is too big for its `size`/`timeout` still produces a report. Skipped mutants
+  are listed in `not_run.txt` and are scored as neither caught nor missed.
+- **`mutants.out` artifacts** are written to `$TEST_UNDECLARED_OUTPUTS_DIR`,
+  which Bazel collects into `test.outputs/outputs.zip`. No attribute is needed.
+  Contents: `outcomes.json`, `mutants.json`, `caught.txt`, `missed.txt`,
+  `timeout.txt`, `unviable.txt`, `not_run.txt`, `annotations.txt`, `log/` and
+  `diff/`. `lock.json` is not written — every Bazel test already has a private
+  output directory.
+
+  `annotations.txt` holds GitHub `::warning` workflow commands for missed
+  mutants. They are written to a file rather than stdout because GitHub only
+  scrapes a workflow *step*'s stdout, so emitting them from inside
+  `bazel test` would silently do nothing; a workflow step can `cat` the file.
+
 ### Deprecated
 
 - **`allow_survivors`** is now defined as "remove `missed` from `fail_on`".

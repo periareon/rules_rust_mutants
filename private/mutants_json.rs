@@ -34,6 +34,7 @@ pub struct RawMutant {
     pub span_start_line: usize,
     pub span_start_column: usize,
     pub span_end_line: usize,
+    pub span_end_column: usize,
 }
 
 fn field<'a>(object: &'a Value, key: &str) -> Result<&'a Value, String> {
@@ -78,6 +79,7 @@ fn parse_one(value: &Value) -> Result<RawMutant, String> {
         span_start_line: usize_field(start, "line")?,
         span_start_column: usize_field(start, "column")?,
         span_end_line: usize_field(end, "line")?,
+        span_end_column: usize_field(end, "column")?,
     })
 }
 
@@ -351,6 +353,7 @@ mod tests {
         assert_eq!(mutants[0].span_start_line, 2);
         assert_eq!(mutants[0].span_start_column, 5);
         assert_eq!(mutants[0].span_end_line, 2);
+        assert_eq!(mutants[0].span_end_column, 10);
     }
 
     #[test]

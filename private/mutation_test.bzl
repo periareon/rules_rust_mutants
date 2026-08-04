@@ -285,6 +285,12 @@ def _rust_mutation_test_impl(ctx):
         args_content.add("--fail-on", outcome)
     if ctx.attr.allow_survivors:
         args_content.add("--allow-survivors")
+    if ctx.attr.test_timeout_secs >= 0:
+        args_content.add("--test-timeout-secs", str(ctx.attr.test_timeout_secs))
+    if ctx.attr.build_timeout_secs >= 0:
+        args_content.add("--build-timeout-secs", str(ctx.attr.build_timeout_secs))
+    args_content.add("--minimum-test-timeout-secs", str(ctx.attr.minimum_test_timeout_secs))
+    args_content.add("--timeout-multiplier", ctx.attr.timeout_multiplier)
     ctx.actions.write(args_file, args_content)
 
     runner = ctx.actions.declare_file(ctx.label.name)
@@ -397,6 +403,17 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                   "surviving mutants and on timeouts, and tolerates mutants that do not " +
                   "compile (`unviable`), since those say nothing about test quality.",
         ),
+        "build_timeout_secs": attr.int(
+            default = -1,
+            doc = "Seconds before a mutant's compile is killed. `-1` (the default) means " +
+                  "no build timeout, matching cargo-mutants: build times vary too much " +
+                  "between machines to scale safely from a single measurement.",
+        ),
+        "minimum_test_timeout_secs": attr.int(
+            default = 20,
+            doc = "Floor for the derived test timeout, in seconds. Without it, a fast test " +
+                  "suite would produce a timeout so short that every mutant flakes.",
+        ),
         "mutants_config": attr.label(
             allow_single_file = [".toml"],
             doc = "Optional cargo-mutants configuration file. " +
@@ -405,6 +422,19 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
         ),
         "rustc_flags": attr.string_list(
             doc = "Additional flags passed through to rustc when compiling the baseline and mutant test binaries.",
+        ),
+        "test_timeout_secs": attr.int(
+            default = -1,
+            doc = "Seconds before a mutant's tests are killed. `-1` (the default) derives " +
+                  "the timeout from the baseline: " +
+                  "`max(minimum_test_timeout_secs, ceil(baseline * timeout_multiplier))`. " +
+                  "The whole process group is killed, so a mutant that spawns children " +
+                  "cannot leak them.",
+        ),
+        "timeout_multiplier": attr.string(
+            default = "5.0",
+            doc = "Multiplier applied to the baseline test duration to derive the mutant " +
+                  "test timeout. A string because Starlark has no float attribute type.",
         ),
         "_cargo_mutants": attr.label(
             default = Label("//private:cargo_mutants"),

@@ -88,6 +88,33 @@ rust_mutation_test(
 )
 
 rust_library(
+    name = "infinite_loop_example",
+    srcs = ["infinite_loop/lib.rs"],
+    edition = "2021",
+    lint_config = ":mutation_fixture_lints",
+)
+
+# `fail_on` without "timeout", so the target reports the timeout rather than
+# failing on it. The short explicit timeout keeps the test quick.
+rust_mutation_test(
+    name = "infinite_loop_example_mutation_test",
+    size = "medium",
+    crate = ":infinite_loop_example",
+    fail_on = ["missed"],
+    tags = ["manual"],
+    test_timeout_secs = 5,
+)
+
+# The same fixture under the default `fail_on`, which includes "timeout".
+rust_mutation_test(
+    name = "infinite_loop_strict_example_mutation_test",
+    size = "medium",
+    crate = ":infinite_loop_example",
+    tags = ["manual"],
+    test_timeout_secs = 5,
+)
+
+rust_library(
     name = "compile_data_example",
     srcs = ["compile_data/lib.rs"],
     compile_data = ["compile_data/message.txt"],
@@ -211,6 +238,23 @@ rust_mutation_test(
     size = "small",
     crate = ":failing_baseline_example",
     tags = ["manual"],
+)
+
+sh_test(
+    name = "timeout_handling_test",
+    size = "medium",
+    srcs = ["timeout_handling_test.sh"],
+    data = [
+        ":infinite_loop_example_mutation_test",
+        ":infinite_loop_strict_example_mutation_test",
+    ],
+)
+
+sh_test(
+    name = "mutants_out_artifacts_test",
+    size = "medium",
+    srcs = ["mutants_out_artifacts_test.sh"],
+    data = [":survivor_allow_survivors_example_mutation_test"],
 )
 
 sh_test(
