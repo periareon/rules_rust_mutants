@@ -23,10 +23,10 @@ filegroup(
 )
 """,
         name = "cargo_mutants_src",
-        sha256 = "0a505ab4fe1621d778810d025f8843d57e552c6160875618e8a339fb5c2b2326",
-        strip_prefix = "cargo-mutants-f9ac4de4abaeec486b2b55d5ed30859ecd9d12b1",
+        sha256 = "f95934baf50627f61d41a9f0d9841662834f4968f4649e15f2e60e4c31d80220",
+        strip_prefix = "cargo-mutants-8ab1dc786a1f61a4e370416cc6c68b81a704e917",
         type = "tar.gz",
-        urls = ["https://codeload.github.com/sourcefrog/cargo-mutants/tar.gz/f9ac4de4abaeec486b2b55d5ed30859ecd9d12b1"],
+        urls = ["https://codeload.github.com/sourcefrog/cargo-mutants/tar.gz/8ab1dc786a1f61a4e370416cc6c68b81a704e917"],
     )
 
     direct_deps = []

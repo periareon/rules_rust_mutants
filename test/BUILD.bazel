@@ -187,6 +187,16 @@ rust_mutation_test(
 )
 
 sh_test(
+    name = "cargo_mutants_json_shape_test",
+    size = "small",
+    srcs = ["cargo_mutants_json_shape_test.sh"],
+    data = [
+        "lib.rs",
+        "//private:cargo_mutants",
+    ],
+)
+
+sh_test(
     name = "survivor_output_test",
     size = "small",
     srcs = ["survivor_output_test.sh"],
