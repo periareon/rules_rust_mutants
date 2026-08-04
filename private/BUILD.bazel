@@ -8,6 +8,7 @@ package(default_visibility = ["//visibility:public"])
 # Kept in one place so the binary and its unit test cannot drift apart as the
 # runner grows modules.
 RUNNER_SRCS = [
+    "glob.rs",
     "mutants_json.rs",
     "outcome.rs",
     "process.rs",
@@ -16,6 +17,7 @@ RUNNER_SRCS = [
 ]
 
 RUNNER_DEPS = [
+    "//3rdparty/crates:globset",
     "//3rdparty/crates:jiff",
     "//3rdparty/crates:nix",
     "//3rdparty/crates:serde_json",

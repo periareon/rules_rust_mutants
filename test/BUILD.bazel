@@ -87,6 +87,52 @@ rust_mutation_test(
     tags = ["manual"],
 )
 
+# Each of these mutates the same two-file crate through a different filter,
+# so the mutant lists can be compared against the unfiltered baseline.
+rust_mutation_test(
+    name = "filter_examine_re_mutation_test",
+    size = "small",
+    crate = ":multifile_example",
+    examine_re = ["replace \\+ with"],
+    fail_on = [],
+    tags = ["manual"],
+)
+
+rust_mutation_test(
+    name = "filter_file_glob_mutation_test",
+    size = "small",
+    crate = ":multifile_example",
+    fail_on = [],
+    # A glob containing "/" matches the whole workspace-relative path.
+    file = ["test/multifile/math.rs"],
+    tags = ["manual"],
+)
+
+rust_mutation_test(
+    name = "filter_exclude_glob_mutation_test",
+    size = "small",
+    crate = ":multifile_example",
+    exclude = ["math.rs"],
+    fail_on = [],
+    tags = ["manual"],
+)
+
+rust_mutation_test(
+    name = "filter_error_values_mutation_test",
+    size = "small",
+    crate = ":fallible_example",
+    error_values = ["String::from(\"mutated\")"],
+    fail_on = [],
+    tags = ["manual"],
+)
+
+rust_library(
+    name = "fallible_example",
+    srcs = ["fallible/lib.rs"],
+    edition = "2021",
+    lint_config = ":mutation_fixture_lints",
+)
+
 rust_library(
     name = "infinite_loop_example",
     srcs = ["infinite_loop/lib.rs"],
@@ -238,6 +284,19 @@ rust_mutation_test(
     size = "small",
     crate = ":failing_baseline_example",
     tags = ["manual"],
+)
+
+sh_test(
+    name = "filter_support_test",
+    size = "medium",
+    srcs = ["filter_support_test.sh"],
+    data = [
+        ":filter_error_values_mutation_test",
+        ":filter_examine_re_mutation_test",
+        ":filter_exclude_glob_mutation_test",
+        ":filter_file_glob_mutation_test",
+        ":multifile_example_mutation_test",
+    ],
 )
 
 sh_test(

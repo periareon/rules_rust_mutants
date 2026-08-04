@@ -262,6 +262,12 @@ def _rust_mutation_test_impl(ctx):
     cargo_mutants_tool = ctx.executable._cargo_mutants
     args_file = ctx.actions.declare_file(ctx.label.name + ".mutation_args")
     args_content = ctx.actions.args()
+
+    # The runner reads this file one argument per line. The default "shell"
+    # format would quote any value containing shell metacharacters, so a regex
+    # like `replace \+ with` would arrive wrapped in literal single quotes and
+    # silently match nothing.
+    args_content.set_param_file_format("multiline")
     args_content.add("--rustc", toolchain.rustc.short_path)
     args_content.add("--cargo", toolchain.cargo.short_path)
     args_content.add("--cargo-mutants", cargo_mutants_tool.short_path)
@@ -275,6 +281,18 @@ def _rust_mutation_test_impl(ctx):
         args_content.add("--mutants-config", ctx.file.mutants_config.short_path)
     for pattern in ctx.attr.exclude_re:
         args_content.add("--exclude-re", pattern)
+    for pattern in ctx.attr.examine_re:
+        args_content.add("--examine-re", pattern)
+    for name in ctx.attr.skip_calls:
+        args_content.add("--skip-calls", name)
+    if ctx.attr.skip_calls_defaults != "auto":
+        args_content.add("--skip-calls-defaults", ctx.attr.skip_calls_defaults)
+    for value in ctx.attr.error_values:
+        args_content.add("--error-value", value)
+    for pattern in ctx.attr.file:
+        args_content.add("--file-glob", pattern)
+    for pattern in ctx.attr.exclude:
+        args_content.add("--exclude-glob", pattern)
     for outcome in ctx.attr.fail_on:
         if outcome not in _FAIL_ON_VALUES:
             fail("Invalid `fail_on` value {} on {}; expected one of {}".format(
@@ -387,6 +405,26 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                   "The crate's inline `#[cfg(test)]` tests are compiled " +
                   "and run against each mutation.",
         ),
+        "error_values": attr.string_list(
+            doc = "Extra error values to return from functions returning `Result`, e.g. " +
+                  "`[\"::anyhow::anyhow!(\\\"mutated\\\")\"]`. Forwarded as " +
+                  "`cargo mutants --error <value>`. Without this, cargo-mutants only " +
+                  "generates `Ok(..)` replacements, so error paths go untested.",
+        ),
+        "examine_re": attr.string_list(
+            doc = "Regular expression patterns selecting which mutants to run; anything " +
+                  "not matching is skipped. Forwarded as `cargo mutants --re <pattern>`. " +
+                  "The same basename caveat as `exclude_re` applies.",
+        ),
+        "exclude": attr.string_list(
+            doc = "Globs for source files to skip. A glob containing `/` matches the whole " +
+                  "workspace-relative path; one without matches a filename, or a directory " +
+                  "and its contents, anywhere. Applied before `file`. " +
+                  "\n\n" +
+                  "Unlike `exclude_re`, this matches real workspace-relative paths, because " +
+                  "it is applied here rather than inside cargo-mutants. It is also faster: " +
+                  "an excluded file never gets a cargo-mutants subprocess at all.",
+        ),
         "exclude_re": attr.string_list(
             doc = "Regular expression patterns to exclude mutants. " +
                   "Each pattern is forwarded as `cargo mutants --exclude-re <pattern>`. " +
@@ -414,11 +452,34 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
             doc = "Floor for the derived test timeout, in seconds. Without it, a fast test " +
                   "suite would produce a timeout so short that every mutant flakes.",
         ),
+        "file": attr.string_list(
+            doc = "Globs for source files to mutate; with none, every source is mutated. " +
+                  "A glob containing `/` matches the whole workspace-relative path; one " +
+                  "without matches a filename, or a directory and its contents, anywhere. " +
+                  "Matched before `exclude`.",
+        ),
         "mutants_config": attr.label(
             allow_single_file = [".toml"],
             doc = "Optional cargo-mutants configuration file. " +
                   "It is forwarded as `cargo mutants --config <path>`. " +
                   "If all mutants are filtered out, the target succeeds and reports no mutants.",
+        ),
+        "skip_calls": attr.string_list(
+            doc = "Function and method names whose calls should not be mutated. Forwarded " +
+                  "as `cargo mutants --skip-calls <name>`. Matches the final path " +
+                  "component only, ignoring type parameters.",
+        ),
+        "skip_calls_defaults": attr.string(
+            default = "auto",
+            values = [
+                "auto",
+                "true",
+                "false",
+            ],
+            doc = "Whether to also skip cargo-mutants' built-in `skip_calls` list " +
+                  "(currently `with_capacity`). `auto` (the default) leaves the decision " +
+                  "to cargo-mutants. A string rather than a bool because the flag is " +
+                  "tri-state upstream and Starlark bools cannot express \"unset\".",
         ),
         "rustc_flags": attr.string_list(
             doc = "Additional flags passed through to rustc when compiling the baseline and mutant test binaries.",

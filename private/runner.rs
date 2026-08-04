@@ -5,6 +5,7 @@
 //! runs the resulting test binary, and scores the result using the same
 //! taxonomy cargo-mutants uses.
 
+mod glob;
 mod mutants_json;
 mod outcome;
 mod process;
@@ -18,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use glob::{build_glob_set, filter_paths};
 use mutants_json::{
     apply_unified_diff, parse_mutants_json, rewrite_diff_paths, rewrite_mutant_name,
     unlocated_name, verify_mutation_confined,
@@ -79,6 +81,12 @@ struct Args {
     cargo_mutants: Option<PathBuf>,
     mutants_config: Option<PathBuf>,
     exclude_re: Vec<String>,
+    examine_re: Vec<String>,
+    skip_calls: Vec<String>,
+    skip_calls_defaults: Option<bool>,
+    error_values: Vec<String>,
+    file_globs: Vec<String>,
+    exclude_globs: Vec<String>,
     allow_survivors: bool,
     fail_on: Vec<String>,
     timeouts: TimeoutOptions,
@@ -123,6 +131,12 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
     let mut cargo_mutants = None;
     let mut mutants_config = None;
     let mut exclude_re = Vec::new();
+    let mut examine_re = Vec::new();
+    let mut skip_calls = Vec::new();
+    let mut skip_calls_defaults = None;
+    let mut error_values = Vec::new();
+    let mut file_globs = Vec::new();
+    let mut exclude_globs = Vec::new();
     let mut allow_survivors = false;
     let mut fail_on = Vec::new();
     let mut timeouts = TimeoutOptions::default();
@@ -184,6 +198,35 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
             }
             "--exclude-re" => {
                 exclude_re.push(next_arg_value(raw, &mut i, "--exclude-re"));
+            }
+            "--examine-re" => {
+                examine_re.push(next_arg_value(raw, &mut i, "--examine-re"));
+            }
+            "--skip-calls" => {
+                skip_calls.push(next_arg_value(raw, &mut i, "--skip-calls"));
+            }
+            "--skip-calls-defaults" => {
+                let value = next_arg_value(raw, &mut i, "--skip-calls-defaults");
+                skip_calls_defaults = match value.as_str() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    other => {
+                        eprintln!(
+                            "--skip-calls-defaults must be true or false, got '{}'",
+                            other
+                        );
+                        std::process::exit(ExitCode::Usage as i32);
+                    }
+                };
+            }
+            "--error-value" => {
+                error_values.push(next_arg_value(raw, &mut i, "--error-value"));
+            }
+            "--file-glob" => {
+                file_globs.push(next_arg_value(raw, &mut i, "--file-glob"));
+            }
+            "--exclude-glob" => {
+                exclude_globs.push(next_arg_value(raw, &mut i, "--exclude-glob"));
             }
             "--fail-on" => {
                 fail_on.push(next_arg_value(raw, &mut i, "--fail-on"));
@@ -258,6 +301,12 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
         cargo_mutants,
         mutants_config,
         exclude_re,
+        examine_re,
+        skip_calls,
+        skip_calls_defaults,
+        error_values,
+        file_globs,
+        exclude_globs,
         allow_survivors,
         fail_on,
         timeouts,
@@ -595,16 +644,78 @@ fn basename(path: &Path) -> String {
         .unwrap_or_else(|| display_path(path))
 }
 
+/// Filters that select which mutants are generated.
+///
+/// The regex and AST-shaped ones are delegated to cargo-mutants, which honours
+/// them under `--Zmutate-file`. The path globs are not: they are applied by
+/// cargo-mutants during tree discovery, which `--Zmutate-file` bypasses, so we
+/// apply them ourselves before spawning anything.
+struct Filters<'a> {
+    exclude_re: &'a [String],
+    examine_re: &'a [String],
+    skip_calls: &'a [String],
+    skip_calls_defaults: Option<bool>,
+    error_values: &'a [String],
+    file_globs: &'a [String],
+    exclude_globs: &'a [String],
+}
+
+impl Filters<'_> {
+    /// Add every delegated filter to a cargo-mutants invocation.
+    fn apply_to(&self, command: &mut Command) {
+        for pattern in self.exclude_re {
+            command.arg("--exclude-re").arg(pattern);
+        }
+        for pattern in self.examine_re {
+            command.arg("--re").arg(pattern);
+        }
+        for name in self.skip_calls {
+            command.arg("--skip-calls").arg(name);
+        }
+        if let Some(defaults) = self.skip_calls_defaults {
+            command.arg(format!("--skip-calls-defaults={}", defaults));
+        }
+        for value in self.error_values {
+            command.arg("--error").arg(value);
+        }
+    }
+
+    /// Narrow the source list using the path globs.
+    fn select_sources(&self, source_paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
+        let include = build_glob_set(self.file_globs)?;
+        let exclude = build_glob_set(self.exclude_globs)?;
+        if include.is_none() && exclude.is_none() {
+            return Ok(source_paths);
+        }
+        Ok(
+            filter_paths(source_paths.iter(), include.as_ref(), exclude.as_ref())
+                .into_iter()
+                .cloned()
+                .collect(),
+        )
+    }
+}
+
 fn collect_mutants_with_cargo_mutants(
     cargo_mutants: &Path,
     cargo: &Path,
     mutants_config: Option<&Path>,
-    exclude_re: &[String],
+    filters: &Filters<'_>,
     sources: &HashMap<PathBuf, String>,
     base_env: &HashMap<OsString, OsString>,
 ) -> Result<Vec<Mutant>, String> {
     let mut source_paths: Vec<PathBuf> = sources.keys().cloned().collect();
     source_paths.sort();
+
+    let selected = source_paths.len();
+    let source_paths = filters.select_sources(source_paths)?;
+    if source_paths.len() != selected {
+        println!(
+            "Mutating {} of {} source files after applying `file`/`exclude` globs.",
+            source_paths.len(),
+            selected
+        );
+    }
 
     let mut mutants = Vec::new();
     for source_path in source_paths {
@@ -624,9 +735,7 @@ fn collect_mutants_with_cargo_mutants(
         if let Some(config) = mutants_config {
             command.arg("--config").arg(config);
         }
-        for pattern in exclude_re {
-            command.arg("--exclude-re").arg(pattern);
-        }
+        filters.apply_to(&mut command);
 
         let output = command.output().map_err(|e| {
             format!(
@@ -706,7 +815,7 @@ fn collect_mutants(
     cargo_mutants: &Path,
     cargo: &Path,
     mutants_config: Option<&Path>,
-    exclude_re: &[String],
+    filters: &Filters<'_>,
     base_env: &HashMap<OsString, OsString>,
 ) -> Result<Vec<Mutant>, String> {
     if !cargo_mutants_available(cargo_mutants, base_env) {
@@ -720,7 +829,7 @@ fn collect_mutants(
         cargo_mutants,
         cargo,
         mutants_config,
-        exclude_re,
+        filters,
         sources,
         base_env,
     )
@@ -1163,12 +1272,21 @@ fn run() -> i32 {
     );
     let mutants_config = args.mutants_config.clone().map(absolutize);
 
+    let filters = Filters {
+        exclude_re: &args.exclude_re,
+        examine_re: &args.examine_re,
+        skip_calls: &args.skip_calls,
+        skip_calls_defaults: args.skip_calls_defaults,
+        error_values: &args.error_values,
+        file_globs: &args.file_globs,
+        exclude_globs: &args.exclude_globs,
+    };
     let mutants = match collect_mutants(
         &sources,
         &cargo_mutants,
         &cargo,
         mutants_config.as_deref(),
-        &args.exclude_re,
+        &filters,
         &subprocess_env,
     ) {
         Ok(mutants) => mutants,
@@ -1178,7 +1296,7 @@ fn run() -> i32 {
         }
     };
 
-    let output = bail!(Output::create(&preferred_temp_dir()));
+    let output = bail!(Output::for_bazel_test(&preferred_temp_dir()));
     let deadline = bazel_deadline();
 
     println!("Running baseline compile+test...");
@@ -1284,6 +1402,12 @@ mod tests {
             cargo_mutants: None,
             mutants_config: None,
             exclude_re: Vec::new(),
+            examine_re: Vec::new(),
+            skip_calls: Vec::new(),
+            skip_calls_defaults: None,
+            error_values: Vec::new(),
+            file_globs: Vec::new(),
+            exclude_globs: Vec::new(),
             allow_survivors: false,
             fail_on: vec!["missed".to_string(), "timeout".to_string()],
             timeouts: TimeoutOptions::default(),

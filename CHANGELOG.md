@@ -88,6 +88,26 @@ the output for `SURVIVED` needs updating.
   scrapes a workflow *step*'s stdout, so emitting them from inside
   `bazel test` would silently do nothing; a workflow step can `cat` the file.
 
+- **Filter attributes.** `examine_re`, `skip_calls`, `skip_calls_defaults` and
+  `error_values` are forwarded to cargo-mutants, which honours all of them
+  under `--Zmutate-file`.
+
+  `file` and `exclude` globs are *not* forwarded: upstream applies those during
+  tree discovery, which `--Zmutate-file` bypasses, so passing them through
+  would silently do nothing. They are implemented here instead, using a port of
+  upstream's `glob.rs` matching rules (a glob containing `/` matches the whole
+  path; one without matches a filename or directory anywhere; `*` never matches
+  `/`). Because they are applied here they match real **workspace-relative**
+  paths — unlike `exclude_re` — and they are applied before spawning
+  cargo-mutants, so an excluded file costs nothing.
+
+### Fixed
+
+- The runner's argument file was written in Bazel's default "shell" param-file
+  format, which quotes values containing shell metacharacters. An `exclude_re`
+  such as `replace \+ with` therefore reached the runner wrapped in literal
+  single quotes and matched nothing. It is now written one argument per line.
+
 ### Deprecated
 
 - **`allow_survivors`** is now defined as "remove `missed` from `fail_on`".

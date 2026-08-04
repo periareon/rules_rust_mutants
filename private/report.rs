@@ -57,15 +57,22 @@ fn slugify(name: &str) -> String {
 }
 
 impl Output {
-    /// Create the output directory.
+    /// Create the output directory under `$TEST_UNDECLARED_OUTPUTS_DIR`,
+    /// falling back to `fallback_base` so per-scenario logs exist even when
+    /// run outside `bazel test`.
+    pub fn for_bazel_test(fallback_base: &Path) -> Result<Output, String> {
+        match std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR") {
+            Some(dir) => Output::create(&PathBuf::from(dir), true),
+            None => Output::create(fallback_base, false),
+        }
+    }
+
+    /// Create the output directory under an explicit base.
     ///
-    /// Prefers `$TEST_UNDECLARED_OUTPUTS_DIR`; falls back to `fallback_base`
-    /// so that per-scenario logs exist even when run outside `bazel test`.
-    pub fn create(fallback_base: &Path) -> Result<Output, String> {
-        let (base, collected_by_bazel) = match std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR") {
-            Some(dir) => (PathBuf::from(dir), true),
-            None => (fallback_base.to_path_buf(), false),
-        };
+    /// The environment is read by [`Output::for_bazel_test`] rather than here,
+    /// so that tests get a directory of their own instead of all racing on the
+    /// one Bazel handed the enclosing test.
+    pub fn create(base: &Path, collected_by_bazel: bool) -> Result<Output, String> {
         let root = base.join("mutants.out");
         let log_dir = root.join("log");
         let diff_dir = root.join("diff");
@@ -341,7 +348,7 @@ mod tests {
     #[test]
     fn writes_the_upstream_artifact_set() {
         let base = temp_dir("artifacts");
-        let output = Output::create(&base).expect("output dir");
+        let output = Output::create(&base, false).expect("output dir");
         let lab = sample_lab();
         output
             .finish(&lab, &[mutant("not run one")], ExitCode::FoundProblems)
@@ -373,7 +380,7 @@ mod tests {
     #[test]
     fn txt_lists_partition_the_mutants_by_outcome() {
         let base = temp_dir("lists");
-        let output = Output::create(&base).expect("output dir");
+        let output = Output::create(&base, false).expect("output dir");
         output
             .finish(
                 &sample_lab(),
@@ -409,7 +416,7 @@ mod tests {
     #[test]
     fn outcomes_json_records_the_upstream_exit_code() {
         let base = temp_dir("json");
-        let output = Output::create(&base).expect("output dir");
+        let output = Output::create(&base, false).expect("output dir");
         output
             .finish(&sample_lab(), &[], ExitCode::FoundProblems)
             .expect("artifacts should be written");
@@ -441,7 +448,7 @@ mod tests {
     #[test]
     fn diffs_are_written_per_mutant() {
         let base = temp_dir("diffs");
-        let output = Output::create(&base).expect("output dir");
+        let output = Output::create(&base, false).expect("output dir");
         output
             .finish(&sample_lab(), &[], ExitCode::FoundProblems)
             .expect("artifacts should be written");
@@ -458,7 +465,7 @@ mod tests {
     #[test]
     fn scenario_logs_are_uniquely_named_for_identical_mutant_names() {
         let base = temp_dir("logs");
-        let output = Output::create(&base).expect("output dir");
+        let output = Output::create(&base, false).expect("output dir");
         let a = output.scenario_log(0, "test/lib.rs:1:1: same");
         let b = output.scenario_log(1, "test/lib.rs:1:1: same");
         assert_ne!(a, b);
