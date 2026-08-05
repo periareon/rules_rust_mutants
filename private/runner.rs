@@ -19,6 +19,8 @@ use std::fs;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use glob::{build_glob_set, filter_paths};
@@ -97,6 +99,8 @@ struct Args {
     fail_on: Vec<String>,
     infra_failure_patterns: Vec<String>,
     confirm_caught_runs: usize,
+    jobs: usize,
+    test_args: Vec<String>,
     timeouts: TimeoutOptions,
 }
 
@@ -150,6 +154,8 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
     let mut fail_on = Vec::new();
     let mut infra_failure_patterns = Vec::new();
     let mut confirm_caught_runs = 0usize;
+    let mut jobs = 1usize;
+    let mut test_args = Vec::new();
     let mut timeouts = TimeoutOptions::default();
 
     let mut i = 0;
@@ -244,6 +250,24 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
             }
             "--fail-on" => {
                 fail_on.push(next_arg_value(raw, &mut i, "--fail-on"));
+            }
+            "--test-arg" => {
+                test_args.push(next_arg_value(raw, &mut i, "--test-arg"));
+            }
+            "--jobs" => {
+                let value = next_arg_value(raw, &mut i, "--jobs");
+                jobs = match value.parse::<usize>() {
+                    // `0` means "one worker per available core", matching how
+                    // most tools spell it.
+                    Ok(0) => std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(1),
+                    Ok(value) => value,
+                    Err(_) => {
+                        eprintln!("--jobs must be a non-negative integer, got '{}'", value);
+                        std::process::exit(ExitCode::Usage as i32);
+                    }
+                };
             }
             "--infra-failure-pattern" => {
                 infra_failure_patterns.push(next_arg_value(raw, &mut i, "--infra-failure-pattern"));
@@ -342,6 +366,8 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
         fail_on,
         infra_failure_patterns,
         confirm_caught_runs,
+        jobs,
+        test_args,
         timeouts,
     }
 }
@@ -659,6 +685,34 @@ fn subprocess_base_env() -> Result<HashMap<OsString, OsString>, String> {
     Ok(env)
 }
 
+/// A private scratch space for one worker, layered over the campaign's env.
+///
+/// `subprocess_base_env` points `HOME`, `TMPDIR` and `CARGO_HOME` at the single
+/// `TEST_TMPDIR`, which is fine while scenarios run one at a time. Under
+/// `jobs > 1` they would share a home directory and a cargo registry lock, so
+/// the per-scenario half of that environment is rebuilt here per worker.
+fn worker_env(
+    base: &HashMap<OsString, OsString>,
+    scratch: &Path,
+) -> Result<HashMap<OsString, OsString>, String> {
+    let mut env = base.clone();
+    let cargo_home = scratch.join("cargo-home");
+    for dir in [scratch, &cargo_home] {
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("Failed to create {}: {}", dir.display(), e))?;
+    }
+
+    let scratch = scratch.to_path_buf().into_os_string();
+    for key in ["TEST_TMPDIR", "HOME", "TMPDIR", "TMP", "TEMP"] {
+        env.insert(OsString::from(key), scratch.clone());
+    }
+    if cfg!(windows) {
+        env.insert(OsString::from("USERPROFILE"), scratch);
+    }
+    env.insert(OsString::from("CARGO_HOME"), cargo_home.into_os_string());
+    Ok(env)
+}
+
 fn configure_command_env<'a>(
     command: &'a mut Command,
     base_env: &HashMap<OsString, OsString>,
@@ -928,17 +982,24 @@ fn scenario_reserve(baseline: &ScenarioOutcome) -> Duration {
     baseline_total.mul_f64(1.5) + Duration::from_secs(5)
 }
 
+/// Where one worker leaves the outcome of one mutant, or the error that
+/// stopped it. `None` means the scenario never started.
+type ScenarioSlot = Mutex<Option<Result<Vec<PhaseResult>, String>>>;
+
 fn run_mutation_campaign<F>(
     mutants: &[Mutant],
     timeout_options: &TimeoutOptions,
     deadline: Option<Instant>,
-    mut execute: F,
+    jobs: usize,
+    execute: F,
 ) -> Result<CampaignOutput, String>
 where
-    F: FnMut(Option<&Mutant>, usize, Timeouts) -> Result<Vec<PhaseResult>, String>,
+    F: Fn(Option<&Mutant>, usize, Timeouts, usize) -> Result<Vec<PhaseResult>, String> + Sync,
 {
+    // The baseline runs alone, on worker 0: everything else is scaled from how
+    // long it took, and it is the thing that proves the setup works at all.
     let baseline_timeouts = Timeouts::for_baseline(timeout_options);
-    let baseline_phases = execute(None, 0, baseline_timeouts)
+    let baseline_phases = execute(None, 0, baseline_timeouts, 0)
         .map_err(|e| format!("Baseline infrastructure error: {}", e))?;
     let baseline = ScenarioOutcome::new(Scenario::Baseline, baseline_phases);
     if baseline.summary() != SummaryOutcome::Success {
@@ -953,30 +1014,82 @@ where
     );
     let reserve = scenario_reserve(&baseline);
 
+    // Results are kept in one slot per mutant rather than pushed as they
+    // finish, so the report reads in mutant order however the work was
+    // scheduled. Output that reordered itself under `jobs` would make the
+    // `sh_test`s that grep it flake.
+    let slots: Vec<ScenarioSlot> = mutants.iter().map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let workers = jobs.max(1).min(mutants.len().max(1));
+
+    std::thread::scope(|scope| {
+        for worker in 0..workers {
+            let slots = &slots;
+            let next = &next;
+            let stop = &stop;
+            let execute = &execute;
+            let mutants = &mutants;
+            scope.spawn(move || loop {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Some(deadline) = deadline {
+                    if Instant::now() + reserve > deadline {
+                        // Stop cleanly rather than letting Bazel SIGKILL us
+                        // partway through, which would produce no report at
+                        // all. Whatever is left keeps its empty slot and is
+                        // reported as not run.
+                        stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+
+                // Claimed after both checks, so every claimed index is run and
+                // no mutant can be silently dropped.
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                if index >= mutants.len() {
+                    break;
+                }
+
+                let result = execute(Some(&mutants[index]), index + 1, mutant_timeouts, worker);
+                if result.is_err() {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                *slots[index]
+                    .lock()
+                    .expect("no worker panics while holding a result slot") = Some(result);
+            });
+        }
+    });
+
     let mut lab = LabOutcome::new();
     lab.add(baseline);
 
     let mut not_run = Vec::new();
-    for (index, mutant) in mutants.iter().enumerate() {
-        if let Some(deadline) = deadline {
-            if Instant::now() + reserve > deadline {
-                // Stop cleanly rather than letting Bazel SIGKILL us partway
-                // through, which would produce no report at all.
-                not_run.extend_from_slice(&mutants[index..]);
-                break;
+    let mut failure = None;
+    for (index, slot) in slots.iter().enumerate() {
+        let result = slot
+            .lock()
+            .expect("no worker panics while holding a result slot")
+            .take();
+        match result {
+            Some(Ok(phases)) => lab.add(ScenarioOutcome::new(
+                Scenario::Mutant(mutants[index].clone()),
+                phases,
+            )),
+            Some(Err(e)) if failure.is_none() => {
+                failure = Some(format!(
+                    "Infrastructure error while evaluating {}: {}",
+                    mutants[index].name, e
+                ));
             }
+            Some(Err(_)) => {}
+            None => not_run.push(mutants[index].clone()),
         }
-
-        let phases = execute(Some(mutant), index + 1, mutant_timeouts).map_err(|e| {
-            format!(
-                "Infrastructure error while evaluating {}: {}",
-                mutant.name, e
-            )
-        })?;
-        lab.add(ScenarioOutcome::new(
-            Scenario::Mutant(mutant.clone()),
-            phases,
-        ));
+    }
+    if let Some(failure) = failure {
+        return Err(failure);
     }
 
     Ok(CampaignOutput { lab, not_run })
@@ -1019,6 +1132,7 @@ fn run_scenario(
     input_files: &HashMap<PathBuf, Vec<u8>>,
     mutation: Option<(&Path, &str)>,
     base_env: &HashMap<OsString, OsString>,
+    test_args: &[String],
     timeouts: Timeouts,
     log_path: &Path,
 ) -> Result<Vec<PhaseResult>, String> {
@@ -1087,12 +1201,10 @@ fn run_scenario(
             return Ok(phases);
         }
 
-        let test_argv = vec![
-            output_path.display().to_string(),
-            "--test-threads=1".to_string(),
-        ];
+        let mut test_argv = vec![output_path.display().to_string()];
+        test_argv.extend(test_args.iter().cloned());
         let mut test_cmd = Command::new(&output_path);
-        configure_command_env(&mut test_cmd, base_env).arg("--test-threads=1");
+        configure_command_env(&mut test_cmd, base_env).args(test_args);
 
         let test_offset = log_len(log_path);
         let test_start = Instant::now();
@@ -1122,7 +1234,13 @@ fn run_scenario(
 struct PlanExecution<'a> {
     rustc: &'a Path,
     plan: &'a Plan,
-    stage: Stage,
+    /// One staged tree per worker.
+    ///
+    /// A stage holds exactly one mutant's sources and rebuilt artifacts at a
+    /// time, so parallel scenarios cannot share one: two workers would
+    /// overwrite each other's staged source and then score whichever mutation
+    /// happened to be on disk when rustc ran.
+    stages: Vec<Stage>,
     /// Per node, in `rebuild_order`, with `${pwd}` already expanded.
     node_params: Vec<Vec<String>>,
     /// Per node, in `rebuild_order`.
@@ -1130,12 +1248,26 @@ struct PlanExecution<'a> {
 }
 
 impl<'a> PlanExecution<'a> {
-    fn prepare(rustc: &'a Path, plan: &'a Plan, stage_root: &Path) -> Result<Self, String> {
+    fn prepare(
+        rustc: &'a Path,
+        plan: &'a Plan,
+        stage_root: &Path,
+        workers: usize,
+    ) -> Result<Self, String> {
         let cwd = std::env::current_dir()
             .map_err(|e| format!("Failed to read current directory: {}", e))?;
         let workspace = test_workspace(&cwd);
         let runfiles_source = runfiles_source(&cwd)?;
-        let stage = Stage::create(stage_root, plan, &cwd, &runfiles_source, &workspace)?;
+        let mut stages = Vec::with_capacity(workers.max(1));
+        for worker in 0..workers.max(1) {
+            stages.push(Stage::create(
+                &stage_root.join(format!("worker{}", worker)),
+                plan,
+                &cwd,
+                &runfiles_source,
+                &workspace,
+            )?);
+        }
 
         let mut node_params = Vec::with_capacity(plan.rebuild_order.len());
         let mut node_envs = Vec::with_capacity(plan.rebuild_order.len());
@@ -1157,7 +1289,7 @@ impl<'a> PlanExecution<'a> {
         Ok(PlanExecution {
             rustc,
             plan,
-            stage,
+            stages,
             node_params,
             node_envs,
         })
@@ -1316,10 +1448,19 @@ finishing"
 
 /// What every `test_targets` execution in a campaign shares.
 struct RunOptions<'a> {
-    base_env: &'a HashMap<OsString, OsString>,
+    /// One environment per worker; see `worker_env`.
+    worker_envs: &'a [HashMap<OsString, OsString>],
     workspace: &'a str,
     infra: &'a InfraFailures,
     confirm_caught_runs: usize,
+}
+
+impl RunOptions<'_> {
+    fn env(&self, worker: usize) -> Result<&HashMap<OsString, OsString>, String> {
+        self.worker_envs
+            .get(worker)
+            .ok_or_else(|| format!("No worker environment for worker {}", worker))
+    }
 }
 
 /// The environment for one execution of one `test_targets` entry.
@@ -1416,17 +1557,16 @@ fn test_target_env(
 /// Recompile every node in the plan, in order, against the staged sources.
 fn rebuild_nodes(
     exec: &PlanExecution<'_>,
+    stage: &Stage,
     base_env: &HashMap<OsString, OsString>,
     timeouts: Timeouts,
     log_path: &Path,
     phases: &mut Vec<PhaseResult>,
 ) -> Result<bool, String> {
     for (index, node) in exec.plan.rebuild_order.iter().enumerate() {
-        let crate_root = exec.stage.crate_root(&node.crate_root_path);
-        let params = exec
-            .stage
-            .rewrite_params(&exec.node_params[index], &crate_root);
-        let output = exec.stage.artifact(&node.output_path);
+        let crate_root = stage.crate_root(&node.crate_root_path);
+        let params = stage.rewrite_params(&exec.node_params[index], &crate_root);
+        let output = stage.artifact(&node.output_path);
         if let Some(parent) = output.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
@@ -1451,7 +1591,7 @@ fn rebuild_nodes(
             .envs(&exec.node_envs[index])
             .env(
                 "CARGO_MANIFEST_DIR",
-                exec.stage.manifest_dir(&node.crate_root_path),
+                stage.manifest_dir(&node.crate_root_path),
             );
 
         let offset = log_len(log_path);
@@ -1496,18 +1636,15 @@ struct RunResult {
 
 /// Spawn one `test_targets` entry once, in its own scratch directory.
 fn execute_run(
-    exec: &PlanExecution<'_>,
+    stage: &Stage,
     run: &Run,
     options: &RunOptions<'_>,
+    base_env: &HashMap<OsString, OsString>,
     run_dir: &Path,
     timeouts: Timeouts,
     log_path: &Path,
 ) -> Result<RunResult, String> {
-    let executable = exec
-        .stage
-        .runfiles
-        .root
-        .join(&run.executable_rlocation_path);
+    let executable = stage.runfiles.root.join(&run.executable_rlocation_path);
     if !executable.exists() {
         return Err(format!(
             "{} is not present in the staged runfiles at {}",
@@ -1516,20 +1653,14 @@ fn execute_run(
         ));
     }
 
-    let env = test_target_env(
-        run,
-        &exec.stage,
-        options.base_env,
-        options.workspace,
-        run_dir,
-    )?;
+    let env = test_target_env(run, stage, base_env, options.workspace, run_dir)?;
 
     let mut command = Command::new(&executable);
     command.env_clear();
     for (key, value) in &env {
         command.env(key, value);
     }
-    command.current_dir(&exec.stage.runfiles.workspace_dir);
+    command.current_dir(&stage.runfiles.workspace_dir);
 
     let offset = log_len(log_path);
     let start = Instant::now();
@@ -1546,9 +1677,12 @@ fn execute_run(
 ///
 /// Stops at the first failure: a later run that passes would make the scenario
 /// look successful, and a mutant that one test catches is caught.
+#[allow(clippy::too_many_arguments)]
 fn run_test_targets(
     exec: &PlanExecution<'_>,
+    stage: &Stage,
     options: &RunOptions<'_>,
+    base_env: &HashMap<OsString, OsString>,
     scenario_dir: &Path,
     timeouts: Timeouts,
     log_path: &Path,
@@ -1556,7 +1690,7 @@ fn run_test_targets(
 ) -> Result<(), String> {
     for (index, run) in exec.plan.runs.iter().enumerate() {
         let run_dir = scenario_dir.join(format!("run{}", index));
-        let result = execute_run(exec, run, options, &run_dir, timeouts, log_path)?;
+        let result = execute_run(stage, run, options, base_env, &run_dir, timeouts, log_path)?;
         let mut exit = result.exit;
 
         // A harness that broke is not a verdict on the mutant, and calling it
@@ -1578,9 +1712,10 @@ fn run_test_targets(
         // CAUGHT, which is a silent overstatement of the test suite.
         if exit.is_failure() && options.confirm_caught_runs > 0 {
             exit = confirm_failure(
-                exec,
+                stage,
                 run,
                 options,
+                base_env,
                 scenario_dir,
                 index,
                 timeouts,
@@ -1607,9 +1742,10 @@ fn run_test_targets(
 /// Re-run a failing test target; a single pass makes it flaky, not a catch.
 #[allow(clippy::too_many_arguments)]
 fn confirm_failure(
-    exec: &PlanExecution<'_>,
+    stage: &Stage,
     run: &Run,
     options: &RunOptions<'_>,
+    base_env: &HashMap<OsString, OsString>,
     scenario_dir: &Path,
     index: usize,
     timeouts: Timeouts,
@@ -1618,7 +1754,7 @@ fn confirm_failure(
 ) -> Result<Exit, String> {
     for attempt in 1..=options.confirm_caught_runs {
         let run_dir = scenario_dir.join(format!("run{}_confirm{}", index, attempt));
-        let result = execute_run(exec, run, options, &run_dir, timeouts, log_path)?;
+        let result = execute_run(stage, run, options, base_env, &run_dir, timeouts, log_path)?;
         if result.exit == Exit::Success {
             println!(
                 "FLAKY: {} failed and then passed on re-run {} of {}; scoring this scenario \
@@ -1635,34 +1771,43 @@ as if the tests passed rather than crediting a flake as a catch.",
 #[allow(clippy::too_many_arguments)]
 fn run_plan_scenario(
     exec: &PlanExecution<'_>,
+    worker: usize,
     sources: &HashMap<PathBuf, String>,
     mutation: Option<(&Path, &str)>,
     options: &RunOptions<'_>,
     timeouts: Timeouts,
     log_path: &Path,
 ) -> Result<Vec<PhaseResult>, String> {
+    let stage = exec
+        .stages
+        .get(worker)
+        .ok_or_else(|| format!("No staged tree for worker {}", worker))?;
+
     // Every mutable part of the stage is reset here rather than trusted to be
     // clean, so one scenario cannot leak into the next.
     for (source_path, content) in sources {
-        exec.stage.write_source(source_path, content)?;
+        stage.write_source(source_path, content)?;
     }
     if let Some((source_path, mutated)) = mutation {
-        exec.stage.write_source(source_path, mutated)?;
+        stage.write_source(source_path, mutated)?;
     }
-    exec.stage.clear_artifacts()?;
+    stage.clear_artifacts()?;
 
-    let scenario_dir = exec.stage.root.join("scenario");
+    let scenario_dir = stage.root.join("scenario");
     let _ = fs::remove_dir_all(&scenario_dir);
     fs::create_dir_all(&scenario_dir)
         .map_err(|e| format!("Failed to create {}: {}", scenario_dir.display(), e))?;
 
+    let base_env = options.env(worker)?;
     let mut phases = Vec::new();
-    if !rebuild_nodes(exec, options.base_env, timeouts, log_path, &mut phases)? {
+    if !rebuild_nodes(exec, stage, base_env, timeouts, log_path, &mut phases)? {
         return Ok(phases);
     }
     run_test_targets(
         exec,
+        stage,
         options,
+        base_env,
         &scenario_dir,
         timeouts,
         log_path,
@@ -1917,23 +2062,39 @@ fn run() -> i32 {
 
     // The stage only exists for multi-node plans; the single-crate path
     // allocates a temp directory per scenario instead.
-    let stage_root = if plan.is_multi_node() {
-        Some(TempDirGuard(bail!(create_unique_temp_dir())))
+    // One worker per mutant at most; more staged trees than there is work for
+    // would be pure setup cost.
+    let workers = args.jobs.max(1).min(mutants.len().max(1));
+    let scratch_root = TempDirGuard(bail!(create_unique_temp_dir()));
+    let mut worker_envs = Vec::with_capacity(workers);
+    for worker in 0..workers {
+        worker_envs.push(bail!(worker_env(
+            &subprocess_env,
+            &scratch_root.0.join(format!("scratch{}", worker)),
+        )));
+    }
+
+    let execution = if plan.is_multi_node() {
+        Some(bail!(PlanExecution::prepare(
+            &args.rustc,
+            &plan,
+            &scratch_root.0.join("stage"),
+            workers,
+        )))
     } else {
         None
-    };
-    let execution = match &stage_root {
-        Some(guard) => Some(bail!(PlanExecution::prepare(&args.rustc, &plan, &guard.0))),
-        None => None,
     };
     let workspace = test_workspace(&cwd.clone().unwrap_or_default());
     let infra = bail!(InfraFailures::new(&args.infra_failure_patterns));
     let run_options = RunOptions {
-        base_env: &subprocess_env,
+        worker_envs: &worker_envs,
         workspace: &workspace,
         infra: &infra,
         confirm_caught_runs: args.confirm_caught_runs,
     };
+    if workers > 1 {
+        println!("Evaluating mutants with {} parallel workers.", workers);
+    }
 
     if let Some(execution) = &execution {
         println!(
@@ -1957,7 +2118,8 @@ fn run() -> i32 {
         &mutants,
         &args.timeouts,
         deadline,
-        |mutation, index, timeouts| {
+        workers,
+        |mutation, index, timeouts, worker| {
             let label = match mutation {
                 Some(mutant) => mutant.name.as_str(),
                 None => "baseline",
@@ -1967,6 +2129,7 @@ fn run() -> i32 {
             match &execution {
                 Some(execution) => run_plan_scenario(
                     execution,
+                    worker,
                     &sources,
                     mutation,
                     &run_options,
@@ -1980,7 +2143,8 @@ fn run() -> i32 {
                     &args.crate_root,
                     &input_files,
                     mutation,
-                    &subprocess_env,
+                    run_options.env(worker)?,
+                    &args.test_args,
                     timeouts,
                     &log_path,
                 ),
@@ -2078,6 +2242,8 @@ mod tests {
             fail_on: vec!["missed".to_string(), "timeout".to_string()],
             infra_failure_patterns: Vec::new(),
             confirm_caught_runs: 0,
+            jobs: 1,
+            test_args: Vec::new(),
             timeouts: TimeoutOptions::default(),
         }
     }
@@ -2199,18 +2365,38 @@ mod tests {
         assert_eq!(rendered[1], "--crate-name=my_crate");
     }
 
-    /// Run a campaign with no deadline and default timeouts.
+    /// Run a sequential campaign with no deadline and default timeouts.
     fn campaign<F>(mutants: &[Mutant], execute: F) -> Result<CampaignOutput, String>
     where
-        F: FnMut(Option<&Mutant>, usize, Timeouts) -> Result<Vec<PhaseResult>, String>,
+        F: Fn(Option<&Mutant>, usize, Timeouts, usize) -> Result<Vec<PhaseResult>, String> + Sync,
     {
-        run_mutation_campaign(mutants, &TimeoutOptions::default(), None, execute)
+        run_mutation_campaign(mutants, &TimeoutOptions::default(), None, 1, execute)
+    }
+
+    /// Hand out prepared scenario results in order, from any worker.
+    ///
+    /// The campaign closure is `Fn + Sync` now that workers share it, so a
+    /// plain iterator no longer works.
+    struct Scripted(Mutex<std::vec::IntoIter<Result<Vec<PhaseResult>, String>>>);
+
+    impl Scripted {
+        fn new(results: Vec<Result<Vec<PhaseResult>, String>>) -> Scripted {
+            Scripted(Mutex::new(results.into_iter()))
+        }
+
+        fn next(&self) -> Result<Vec<PhaseResult>, String> {
+            self.0
+                .lock()
+                .expect("lock")
+                .next()
+                .expect("expected outcome")
+        }
     }
 
     #[test]
     fn baseline_compile_failure_causes_campaign_failure() {
         let mutants = vec![sample_mutant("src/lib.rs")];
-        let result = campaign(&mutants, |_, _, _| {
+        let result = campaign(&mutants, |_, _, _, _| {
             Ok(vec![phase(Phase::Build, Exit::Failure(1))])
         });
         let err = result
@@ -2222,7 +2408,7 @@ mod tests {
     #[test]
     fn baseline_test_failure_causes_campaign_failure() {
         let mutants = vec![sample_mutant("src/lib.rs")];
-        let result = campaign(&mutants, |_, _, _| {
+        let result = campaign(&mutants, |_, _, _, _| {
             Ok(vec![
                 phase(Phase::Build, Exit::Success),
                 phase(Phase::Test, Exit::Failure(101)),
@@ -2237,17 +2423,14 @@ mod tests {
     #[test]
     fn mutant_compile_failure_is_counted_as_unviable_not_caught() {
         let mutants = vec![sample_mutant("src/lib.rs")];
-        let mut outcomes = vec![
+        let outcomes = Scripted::new(vec![
             Ok(passing()),
             Ok(vec![phase(Phase::Build, Exit::Failure(1))]),
-        ]
-        .into_iter();
+        ]);
 
-        let lab = campaign(&mutants, |_, _, _| {
-            outcomes.next().expect("expected outcome")
-        })
-        .expect("campaign should succeed")
-        .lab;
+        let lab = campaign(&mutants, |_, _, _, _| outcomes.next())
+            .expect("campaign should succeed")
+            .lab;
 
         assert_eq!(lab.total_mutants, 1);
         assert_eq!(lab.caught, 0);
@@ -2258,20 +2441,17 @@ mod tests {
     #[test]
     fn mutant_test_failure_is_counted_as_caught() {
         let mutants = vec![sample_mutant("src/lib.rs")];
-        let mut outcomes = vec![
+        let outcomes = Scripted::new(vec![
             Ok(passing()),
             Ok(vec![
                 phase(Phase::Build, Exit::Success),
                 phase(Phase::Test, Exit::Failure(101)),
             ]),
-        ]
-        .into_iter();
+        ]);
 
-        let lab = campaign(&mutants, |_, _, _| {
-            outcomes.next().expect("expected outcome")
-        })
-        .expect("campaign should succeed")
-        .lab;
+        let lab = campaign(&mutants, |_, _, _, _| outcomes.next())
+            .expect("campaign should succeed")
+            .lab;
 
         assert_eq!(lab.caught, 1);
         assert_eq!(lab.unviable, 0);
@@ -2280,13 +2460,11 @@ mod tests {
     #[test]
     fn mutant_pass_is_counted_as_missed() {
         let mutants = vec![sample_mutant("src/lib.rs")];
-        let mut outcomes = vec![Ok(passing()), Ok(passing())].into_iter();
+        let outcomes = Scripted::new(vec![Ok(passing()), Ok(passing())]);
 
-        let lab = campaign(&mutants, |_, _, _| {
-            outcomes.next().expect("expected outcome")
-        })
-        .expect("campaign should succeed")
-        .lab;
+        let lab = campaign(&mutants, |_, _, _, _| outcomes.next())
+            .expect("campaign should succeed")
+            .lab;
 
         assert_eq!(lab.total_mutants, 1);
         assert_eq!(lab.caught, 0);
@@ -2296,7 +2474,7 @@ mod tests {
     #[test]
     fn baseline_infrastructure_error_causes_campaign_failure() {
         let mutants = vec![sample_mutant("src/lib.rs")];
-        let result = campaign(&mutants, |_, _, _| Err("spawn failure".to_string()));
+        let result = campaign(&mutants, |_, _, _, _| Err("spawn failure".to_string()));
         let err = result
             .err()
             .expect("campaign should fail on baseline infrastructure errors");
@@ -2306,11 +2484,9 @@ mod tests {
     #[test]
     fn infrastructure_error_causes_campaign_failure() {
         let mutants = vec![sample_mutant("src/lib.rs")];
-        let mut outcomes = vec![Ok(passing()), Err("io failure".to_string())].into_iter();
+        let outcomes = Scripted::new(vec![Ok(passing()), Err("io failure".to_string())]);
 
-        let result = campaign(&mutants, |_, _, _| {
-            outcomes.next().expect("expected outcome")
-        });
+        let result = campaign(&mutants, |_, _, _, _| outcomes.next());
         let err = result
             .err()
             .expect("campaign should fail on infrastructure errors");
@@ -2324,8 +2500,8 @@ mod tests {
     #[test]
     fn mutant_timeouts_are_derived_from_the_baseline_test_duration() {
         let mutants = vec![sample_mutant("src/lib.rs")];
-        let mut seen: Vec<Timeouts> = Vec::new();
-        let mut outcomes = vec![
+        let seen: Mutex<Vec<Timeouts>> = Mutex::new(Vec::new());
+        let outcomes = Scripted::new(vec![
             Ok(vec![
                 phase(Phase::Build, Exit::Success),
                 PhaseResult {
@@ -2337,21 +2513,22 @@ mod tests {
                 },
             ]),
             Ok(passing()),
-        ]
-        .into_iter();
+        ]);
 
         run_mutation_campaign(
             &mutants,
             &TimeoutOptions::default(),
             None,
-            |_, _, timeouts| {
-                seen.push(timeouts);
-                outcomes.next().expect("expected outcome")
+            1,
+            |_, _, timeouts, _| {
+                seen.lock().expect("lock").push(timeouts);
+                outcomes.next()
             },
         )
         .expect("campaign should succeed");
 
         // The baseline itself is not timed out; the mutant gets 10s * 5.
+        let seen = seen.into_inner().expect("lock");
         assert_eq!(seen[0].test, None);
         assert_eq!(seen[1].test, Some(Duration::from_secs(50)));
     }
@@ -2359,13 +2536,13 @@ mod tests {
     #[test]
     fn scenarios_are_indexed_so_their_logs_do_not_collide() {
         let mutants = vec![sample_mutant("src/lib.rs"), sample_mutant("src/lib.rs")];
-        let mut indices = Vec::new();
-        campaign(&mutants, |_, index, _| {
-            indices.push(index);
+        let indices: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        campaign(&mutants, |_, index, _, _| {
+            indices.lock().expect("lock").push(index);
             Ok(passing())
         })
         .expect("campaign should succeed");
-        assert_eq!(indices, vec![0, 1, 2]);
+        assert_eq!(indices.into_inner().expect("lock"), vec![0, 1, 2]);
     }
 
     #[test]
@@ -2377,7 +2554,8 @@ mod tests {
             &mutants,
             &TimeoutOptions::default(),
             Some(deadline),
-            |_, _, _| Ok(passing()),
+            1,
+            |_, _, _, _| Ok(passing()),
         )
         .expect("the baseline still runs");
 
@@ -2395,7 +2573,8 @@ mod tests {
             &mutants,
             &TimeoutOptions::default(),
             Some(deadline),
-            |_, _, _| Ok(passing()),
+            1,
+            |_, _, _, _| Ok(passing()),
         )
         .expect("campaign should succeed");
 
@@ -2462,6 +2641,84 @@ mod tests {
             triggered_fail_on(&lab, &fail_on),
             vec!["1 missed".to_string(), "1 timeout".to_string()]
         );
+    }
+
+    #[test]
+    fn parallel_workers_report_in_mutant_order_and_drop_nothing() {
+        let mutants: Vec<Mutant> = (0..12)
+            .map(|i| sample_mutant(&format!("src/lib{}.rs", i)))
+            .collect();
+        let workers = 4;
+        let seen_workers: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+
+        let campaign = run_mutation_campaign(
+            &mutants,
+            &TimeoutOptions::default(),
+            None,
+            workers,
+            |_, _, _, worker| {
+                seen_workers.lock().expect("lock").insert(worker);
+                Ok(passing())
+            },
+        )
+        .expect("campaign should succeed");
+
+        assert_eq!(campaign.lab.total_mutants, 12);
+        assert!(campaign.not_run.is_empty());
+
+        // A campaign that appended results as they finished would interleave
+        // them, and the `sh_test`s that grep the report would flake.
+        let reported: Vec<String> = campaign
+            .lab
+            .mutant_outcomes()
+            .map(|outcome| {
+                outcome
+                    .scenario
+                    .mutant()
+                    .expect("mutant outcomes carry a mutant")
+                    .source_path
+                    .display()
+                    .to_string()
+            })
+            .collect();
+        let expected: Vec<String> = mutants
+            .iter()
+            .map(|mutant| mutant.source_path.display().to_string())
+            .collect();
+        assert_eq!(reported, expected);
+
+        let seen = seen_workers.into_inner().expect("lock");
+        assert!(
+            seen.iter().all(|worker| *worker < workers),
+            "worker indices must stay within the pool they were sized for: {:?}",
+            seen
+        );
+    }
+
+    #[test]
+    fn an_error_from_one_worker_fails_the_campaign() {
+        let mutants: Vec<Mutant> = (0..8)
+            .map(|i| sample_mutant(&format!("src/lib{}.rs", i)))
+            .collect();
+        let result = run_mutation_campaign(
+            &mutants,
+            &TimeoutOptions::default(),
+            None,
+            4,
+            |mutation, _, _, _| match mutation {
+                None => Ok(passing()),
+                Some(mutant) if mutant.source_path.ends_with("lib5.rs") => {
+                    Err("io failure".to_string())
+                }
+                Some(_) => Ok(passing()),
+            },
+        );
+        let err = result.err().expect("one worker's error fails the campaign");
+        assert!(
+            err.contains("Infrastructure error while evaluating"),
+            "{err}"
+        );
+        assert!(err.contains("lib5.rs"), "{err}");
     }
 
     fn infra() -> InfraFailures {

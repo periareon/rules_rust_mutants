@@ -319,6 +319,9 @@ def _rust_mutation_test_impl(ctx):
     for pattern in ctx.attr.infra_failure_patterns:
         args_content.add("--infra-failure-pattern", pattern)
     args_content.add("--confirm-caught-runs", str(ctx.attr.confirm_caught_runs))
+    args_content.add("--jobs", str(ctx.attr.jobs))
+    for test_arg in ctx.attr.test_args:
+        args_content.add("--test-arg", test_arg)
     for outcome in ctx.attr.fail_on:
         if outcome not in _FAIL_ON_VALUES:
             fail("Invalid `fail_on` value {} on {}; expected one of {}".format(
@@ -527,6 +530,19 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                   "and health-check timeouts. A mutation that crashes a service or breaks a " +
                   "health endpoint is a legitimate catch.",
         ),
+        "jobs": attr.int(
+            default = 1,
+            doc = "How many mutants to evaluate at a time. `0` means one per available core." +
+                  "\n\n" +
+                  "The default of `1` leaves parallelism to Bazel, which is already running " +
+                  "other targets alongside this one; raise it when a single " +
+                  "`rust_mutation_test` dominates the build. Each worker gets its own staged " +
+                  "tree, `HOME` and `CARGO_HOME`, and results are reported in mutant order " +
+                  "however the work was scheduled." +
+                  "\n\n" +
+                  "Remember to raise `size`/`timeout` accordingly: they bound wall-clock " +
+                  "time, not work.",
+        ),
         "minimum_test_timeout_secs": attr.int(
             default = 20,
             doc = "Floor for the derived test timeout, in seconds. Without it, a fast test " +
@@ -557,6 +573,15 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                   "(currently `with_capacity`). `auto` (the default) leaves the decision " +
                   "to cargo-mutants. A string rather than a bool because the flag is " +
                   "tri-state upstream and Starlark bools cannot express \"unset\".",
+        ),
+        "test_args": attr.string_list(
+            default = ["--test-threads=1"],
+            doc = "Arguments passed to the synthesized test binary built from the crate's own " +
+                  "inline `#[cfg(test)]` tests. The default keeps libtest single-threaded, " +
+                  "which is what this rule has always done." +
+                  "\n\n" +
+                  "This does *not* apply to `test_targets` entries: those are real Bazel test " +
+                  "targets and take their arguments from their own `args` attribute.",
         ),
         "test_targets": attr.label_list(
             aspects = [mutation_plan_aspect],

@@ -78,6 +78,21 @@ the output for `SURVIVED` needs updating.
   cleared, so a `shard_count` on the mutation test cannot silently shard the
   wrapped test as well.
 
+- **`jobs`** evaluates several mutants at a time (`0` means one worker per
+  core). It defaults to `1`, leaving parallelism to Bazel, which is already
+  running other targets alongside this one; raise it when a single
+  `rust_mutation_test` dominates the build, and raise `size`/`timeout` with it.
+
+  Each worker gets its own staged tree, `HOME` and `CARGO_HOME` — a shared stage
+  would have workers overwriting each other's mutated source, so a scenario
+  would score whichever mutation happened to be on disk. Results are collected
+  into per-mutant slots rather than appended as they finish, so the report reads
+  in mutant order however the work was scheduled.
+
+- **`test_args`** replaces the hardcoded `--test-threads=1` on the synthesized
+  test binary; that remains the default. It does not apply to `test_targets`
+  entries, which take their arguments from their own `args` attribute.
+
 - **Broken harnesses are no longer scored as catches.** A `test_targets` entry
   that exits with a harness error (2, 126, 127), leaves
   `$TEST_PREMATURE_EXIT_FILE` behind, or prints a Go-style `panic:` /
