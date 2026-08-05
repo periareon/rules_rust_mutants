@@ -643,6 +643,7 @@ sh_test(
         ":chain_plan_mutation_test",
         ":crate_test_target_mutation_test",
         ":data_target_mutation_test",
+        ":survivor_allow_survivors_example_mutation_test",
     ],
 )
 

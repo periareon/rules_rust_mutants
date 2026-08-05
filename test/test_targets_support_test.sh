@@ -93,6 +93,20 @@ if [[ "${crate_status}" -ne 0 ]]; then
   exit 1
 fi
 
+# The migration invariant: pointing `test_targets` at the `rust_test` that
+# wraps a crate's inline tests must produce exactly the results the synthesized
+# test binary did. Anything else means adopting `test_targets` silently changes
+# what a consumer's numbers mean.
+inline_output="$(./test/survivor_allow_survivors_example_mutation_test 2>&1)"
+verdicts_of() {
+  grep -E "^  .*\.rs:[0-9]+:[0-9]+: .* - [A-Z]+$" <<<"$1" || true
+}
+if [[ "$(verdicts_of "${inline_output}")" != "$(verdicts_of "${crate_output}")" ]]; then
+  echo "Running the inline tests through test_targets changed the results."
+  diff <(verdicts_of "${inline_output}") <(verdicts_of "${crate_output}") || true
+  exit 1
+fi
+
 add_verdicts="$(grep -E "^  test/survivor/lib\.rs:.* in add - [A-Z]+$" <<<"${crate_output}" || true)"
 if [[ -z "${add_verdicts}" ]]; then
   echo "Expected mutants of survivor_example::add in the report."
