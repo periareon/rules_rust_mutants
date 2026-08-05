@@ -24,9 +24,10 @@ load(
     "mutation_plan_aspect",
 )
 
-# Mutation outcomes accepted by the `fail_on` attribute. These match
-# cargo-mutants' `SummaryOutcome` variants; keep in sync with `FAIL_ON_KEYS`
-# in runner.rs.
+# Values accepted by the `fail_on` attribute. The first six match
+# cargo-mutants' `SummaryOutcome` variants; `not_run` is ours, since a mutant
+# the Bazel deadline cut off was never evaluated and so has no outcome. Keep in
+# sync with `FAIL_ON_KEYS` in runner.rs.
 _FAIL_ON_VALUES = [
     "missed",
     "timeout",
@@ -34,6 +35,7 @@ _FAIL_ON_VALUES = [
     "failure",
     "caught",
     "success",
+    "not_run",
 ]
 
 def _plan_nodes(ctx):
@@ -164,6 +166,30 @@ def _check_test_targets_reach_the_crate(ctx, rebuild_order):
                 ),
             )
 
+def _check_baseline_is_not_narrowed(ctx):
+    """A checked-in baseline needs a run that evaluates every mutant.
+
+    `expected_survivors` fails when a listed mutant no longer survives, which is
+    what stops the file rotting into a list of excuses. That check reads a
+    mutant's *absence* from this run's survivors -- so a run that only ever
+    evaluates part of the mutant set reports every unevaluated entry as fixed.
+
+    Sharding is the same hazard, but it arrives through the environment and is
+    handled in the runner, which drops that half of the check and says so.
+    `in_diff` is a rule attribute and can be rejected outright, which is better:
+    the two attributes want opposite things. `in_diff` scopes a run to one
+    change; a baseline is a statement about the whole crate.
+    """
+    if ctx.file.expected_survivors and ctx.file.in_diff:
+        fail(
+            ("{} sets both `expected_survivors` and `in_diff`. A diff-scoped run only " +
+             "evaluates the mutants the diff touches, so every other entry in the " +
+             "baseline would be reported as no longer surviving, and " +
+             "`bazel run {}.update` would rewrite the file down to just those mutants. " +
+             "Use `in_diff` on a pull-request target and keep the baseline on a target " +
+             "that runs everything.").format(ctx.label, ctx.label),
+        )
+
 def _check_toolchain_can_run_what_it_builds(ctx, toolchain):
     """The runner executes what it compiles, so the triples have to match."""
     exec_triple = toolchain.exec_triple.str
@@ -282,6 +308,7 @@ def _rust_mutation_test_impl(ctx):
     )
     toolchain = model.toolchain
     _check_toolchain_can_run_what_it_builds(ctx, toolchain)
+    _check_baseline_is_not_narrowed(ctx)
 
     plan_file = _emit_plan(ctx, model)
 
@@ -540,12 +567,20 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                   "instead. `bazel run //your:target.update` rewrites it from a fresh run.",
         ),
         "fail_on": attr.string_list(
-            default = ["missed", "timeout"],
-            doc = "Mutation outcomes that make this target fail. Accepted values are " +
+            default = ["missed", "timeout", "not_run"],
+            doc = "Outcomes that make this target fail. Accepted values are " +
                   "`missed`, `timeout`, `unviable`, `failure`, `caught` and `success`, " +
-                  "matching cargo-mutants' outcome taxonomy. The default fails on " +
-                  "surviving mutants and on timeouts, and tolerates mutants that do not " +
-                  "compile (`unviable`), since those say nothing about test quality.",
+                  "matching cargo-mutants' outcome taxonomy, plus `not_run`. The default " +
+                  "fails on surviving mutants and on timeouts, and tolerates mutants that " +
+                  "do not compile (`unviable`), since those say nothing about test quality." +
+                  "\n\n" +
+                  "`not_run` is not an outcome: it counts mutants the runner never got to " +
+                  "because Bazel's test deadline was approaching. It fails by default " +
+                  "because the alternative is a target whose `size`/`timeout` is too small " +
+                  "evaluating a handful of mutants, or none, and passing anyway -- which " +
+                  "is indistinguishable from a healthy run. Raise `size`/`timeout` or add " +
+                  "`shard_count` rather than removing it; remove it only for a target that " +
+                  "deliberately samples.",
         ),
         "file": attr.string_list(
             doc = "Globs for source files to mutate; with none, every source is mutated. " +
@@ -699,7 +734,13 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                   "`True` compiles with `--test`; `False` compiles with `--cfg test`, " +
                   "matching `rust_test`'s attribute of the same name. Hardcoding `--test` " +
                   "for a crate that supplies its own `main` produces a binary with no " +
-                  "entry point.",
+                  "entry point." +
+                  "\n\n" +
+                  "Rarely needed: the setting is read from the target named by `crate`, " +
+                  "so a `rust_test(use_libtest_harness = False)` is already honoured. " +
+                  "Setting `False` here as well forces the issue for a `crate` whose own " +
+                  "rule has no such attribute. It cannot force the harness back *on*, " +
+                  "since a crate that says it has no libtest harness is the authority.",
         ),
         "_cargo_mutants": attr.label(
             default = Label("//private:cargo_mutants"),

@@ -211,7 +211,50 @@ the output for `SURVIVED` needs updating.
   paths — unlike `exclude_re` — and they are applied before spawning
   cargo-mutants, so an excluded file costs nothing.
 
+### Changed — runs that meant nothing used to pass
+
+Three configurations produced a green target while telling you nothing. All
+three now fail, and say which one it was.
+
+- **A run the Bazel deadline cut short.** The runner stops starting scenarios
+  shortly before Bazel would SIGKILL it, which is worth keeping — it turns a
+  killed target into one that still reports. But it exited 0, so a target whose
+  `size`/`timeout` was chronically too small evaluated a handful of mutants, or
+  none, and stayed green indefinitely. `fail_on` gained a `not_run` key, in the
+  default. Raise `size`/`timeout` or add `shard_count`; drop `not_run` from
+  `fail_on` only for a target that deliberately samples.
+
+- **A baseline that passed having run no tests.** Exit 0 was the whole of the
+  baseline check, and a libtest binary with no tests in it exits 0. Every mutant
+  was then reported `MISSED` against a suite that could never have caught one —
+  which reads exactly like a crate with weak tests. The baseline now fails when
+  libtest reports zero tests. It fires only on that positive signal, never on
+  the absence of a report, so a harness that prints something else is untouched.
+
+- **`expected_survivors` combined with anything that narrows a run.** The gate's
+  second direction reads a mutant's *absence* from the survivors, so a run that
+  evaluated a subset reported every unevaluated entry as no longer surviving.
+  With `in_diff` this was worse than a spurious failure: `bazel run
+  <target>.update` rewrote the checked-in file down to just the diff's mutants,
+  silently eroding the one file whose purpose is not to rot.
+
+  `expected_survivors` + `in_diff` is now rejected at analysis time. Sharding
+  and deadline truncation cannot be — they arrive through the environment — so
+  those runs drop the "no longer survives" half and say so, keeping the half
+  that is still sound: a mutant that was evaluated and survived is a regression
+  however few of its siblings ran. `.update` refuses a narrowed run outright.
+
 ### Fixed
+
+- **`use_libtest_harness` was read from the mutation target, not the crate.**
+  Same shape as the `crate_features` defect below, one attribute over: a
+  `crate = rust_test(use_libtest_harness = False)` was compiled with `--test`,
+  producing a libtest binary that found no `#[test]` functions, exited 0 and
+  scored every mutant `MISSED`. It now comes from the target named by `crate`.
+
+  The rule's own attribute still exists and still forces `--cfg test` for a
+  `crate` whose rule has no such attribute. It cannot force the harness back
+  *on*: a crate that says it has none is the authority.
 
 - **The crate under test was compiled under the mutation target's attributes
   rather than its own.** `construct_arguments` reads `crate_features`,

@@ -88,4 +88,72 @@ if grep -vE "^(#|$)" test/expected_survivors.txt | grep -qE "\.rs:[0-9]+:"; then
   exit 1
 fi
 
+# A sharded run evaluates a slice of the mutants. The "no longer survives"
+# half of the gate reads a mutant's *absence* from the survivors, so under
+# sharding it would report every entry another shard owns as fixed -- turning
+# the one combination that ought to scale a slow baseline into a guaranteed
+# failure. That half is dropped, and the run says so; the "new survivor" half
+# is still sound per shard and stays.
+shard_dir="$(mktemp -d)"
+trap 'rm -rf "${shard_dir}"' EXIT
+
+for shard in 0 1; do
+  set +e
+  sharded="$(TEST_SHARD_INDEX="${shard}" \
+    TEST_TOTAL_SHARDS=2 \
+    TEST_SHARD_STATUS_FILE="${shard_dir}/status_${shard}" \
+    ./test/expected_survivors_mutation_test 2>&1)"
+  sharded_status=$?
+  set -e
+
+  if [[ "${sharded_status}" -ne 0 ]]; then
+    echo "Shard ${shard} of 2 must not fail against a correct baseline; got ${sharded_status}."
+    echo "${sharded}"
+    exit 1
+  fi
+
+  if ! grep -q "Not checking the baseline for mutants that no longer survive" <<<"${sharded}"; then
+    echo "Shard ${shard} of 2 must say that it dropped half the gate."
+    echo "${sharded}"
+    exit 1
+  fi
+
+  if ! grep -q "A new survivor still fails this target" <<<"${sharded}"; then
+    echo "Shard ${shard} of 2 must say which half of the gate still holds."
+    echo "${sharded}"
+    exit 1
+  fi
+done
+
+# The update flow must refuse a partial run outright. The file is rewritten
+# wholesale, so writing it from one shard would delete every survivor the other
+# shard owns -- silently shrinking the baseline to a fraction of itself.
+update_out="${shard_dir}/rewritten.txt"
+set +e
+refusal="$(RUST_MUTATION_UPDATE_EXPECTED_SURVIVORS="${update_out}" \
+  TEST_SHARD_INDEX=0 \
+  TEST_TOTAL_SHARDS=2 \
+  TEST_SHARD_STATUS_FILE="${shard_dir}/status_update" \
+  ./test/expected_survivors_mutation_test 2>&1)"
+refusal_status=$?
+set -e
+
+if [[ "${refusal_status}" -eq 0 ]]; then
+  echo "Updating a baseline from a single shard must fail."
+  echo "${refusal}"
+  exit 1
+fi
+
+if ! grep -q "Refusing to rewrite the baseline from a partial run" <<<"${refusal}"; then
+  echo "Expected the update refusal to say why."
+  echo "${refusal}"
+  exit 1
+fi
+
+if [[ -e "${update_out}" ]]; then
+  echo "The baseline must not be written at all when the run was partial."
+  cat "${update_out}"
+  exit 1
+fi
+
 echo "The baseline gates in both directions and points at its update target."

@@ -18,3 +18,13 @@ unreachable_test_target_test = analysistest.make(
     _unreachable_test_target_impl,
     expect_failure = True,
 )
+
+def _diff_scoped_baseline_impl(ctx):
+    env = analysistest.begin(ctx)
+    asserts.expect_failure(env, "sets both `expected_survivors` and `in_diff`")
+    return analysistest.end(env)
+
+diff_scoped_baseline_test = analysistest.make(
+    _diff_scoped_baseline_impl,
+    expect_failure = True,
+)

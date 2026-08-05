@@ -71,9 +71,24 @@ const PASSTHROUGH_ENV_VARS: &[&str] = &[
     "SYSTEMDRIVE",
 ];
 
+/// `fail_on` key for mutants the Bazel deadline cut off.
+///
+/// Not a `SummaryOutcome`: a mutant that was never evaluated has no outcome to
+/// score, which is why it lives beside the taxonomy rather than inside it. It
+/// is a `fail_on` key all the same, because a run that quietly evaluated a
+/// fraction of its mutants is the one result this tool must not report as a
+/// pass.
+const NOT_RUN_KEY: &str = "not_run";
+
 /// Outcomes that `fail_on` accepts.
 const FAIL_ON_KEYS: &[&str] = &[
-    "missed", "timeout", "unviable", "failure", "caught", "success",
+    "missed",
+    "timeout",
+    "unviable",
+    "failure",
+    "caught",
+    "success",
+    NOT_RUN_KEY,
 ];
 
 struct Args {
@@ -1013,6 +1028,38 @@ fn describe_baseline_failure(baseline: &ScenarioOutcome) -> String {
     format!("Baseline did not succeed: {:?}", baseline.summary())
 }
 
+/// Whether a baseline that exited 0 actually ran any tests.
+///
+/// Exiting 0 is all the outcome taxonomy asks of a baseline, and a libtest
+/// binary with no tests in it does exactly that. Every mutant then "passes" and
+/// the campaign reports a full set of MISSED against a suite that could never
+/// have caught anything -- the same shape as a genuinely untested crate, and
+/// indistinguishable from one in the output.
+///
+/// The check is deliberately one-sided. It fires only on libtest positively
+/// reporting zero, never on the *absence* of a report, so a custom harness that
+/// prints nothing recognisable is left alone. A plan with several test targets
+/// passes as soon as any one of them ran something: the invariant is that the
+/// campaign can catch a mutant at all, not that every target contributes.
+fn baseline_ran_no_tests(baseline: &ScenarioOutcome) -> bool {
+    let mut saw_empty_run = false;
+    for result in baseline
+        .phase_results
+        .iter()
+        .filter(|pr| pr.phase == Phase::Test)
+    {
+        for line in result.output.lines() {
+            match line.trim().strip_prefix("running ") {
+                Some(rest) if rest.starts_with('0') => saw_empty_run = true,
+                // `running 1 test` / `running 12 tests`: something ran.
+                Some(_) => return false,
+                None => {}
+            }
+        }
+    }
+    saw_empty_run
+}
+
 /// How long the baseline spent in a phase, across every run of it.
 ///
 /// A multi-node plan runs several test targets per scenario; scaling the mutant
@@ -1065,6 +1112,17 @@ where
     let baseline = ScenarioOutcome::new(Scenario::Baseline, baseline_phases);
     if baseline.summary() != SummaryOutcome::Success {
         return Err(describe_baseline_failure(&baseline));
+    }
+    if baseline_ran_no_tests(&baseline) {
+        return Err(
+            "The baseline compiled and exited 0, but ran no tests. Every mutant would be \
+reported MISSED against a suite that cannot catch anything, which reads exactly like a \
+crate with no tests at all.\n\
+\n\
+Usual causes: the crate has no inline `#[cfg(test)]` tests and no `test_targets`; or its \
+tests are not `#[test]` functions and it needs `use_libtest_harness = False`."
+                .to_string(),
+        );
     }
 
     // Mutant timeouts are scaled from how long the baseline tests took, so
@@ -2008,7 +2066,10 @@ fn print_report(lab: &LabOutcome) {
 }
 
 /// Which configured outcomes actually occurred, in a stable order.
-fn triggered_fail_on(lab: &LabOutcome, fail_on: &BTreeSet<String>) -> Vec<String> {
+///
+/// `not_run` is counted separately because it is not a `SummaryOutcome`; it is
+/// appended last so that adding it does not reorder the existing message.
+fn triggered_fail_on(lab: &LabOutcome, not_run: usize, fail_on: &BTreeSet<String>) -> Vec<String> {
     let counts = [
         (SummaryOutcome::MissedMutant, lab.missed),
         (SummaryOutcome::Timeout, lab.timeout),
@@ -2017,11 +2078,15 @@ fn triggered_fail_on(lab: &LabOutcome, fail_on: &BTreeSet<String>) -> Vec<String
         (SummaryOutcome::CaughtMutant, lab.caught),
         (SummaryOutcome::Success, lab.success),
     ];
-    counts
+    let mut triggered: Vec<String> = counts
         .iter()
         .filter(|(summary, count)| *count > 0 && fail_on.contains(summary.fail_on_key()))
         .map(|(summary, count)| format!("{} {}", count, summary.fail_on_key()))
-        .collect()
+        .collect();
+    if not_run > 0 && fail_on.contains(NOT_RUN_KEY) {
+        triggered.push(format!("{} {}", not_run, NOT_RUN_KEY));
+    }
+    triggered
 }
 
 /// Environment variable the `.update` target sets to rewrite the baseline.
@@ -2066,50 +2131,57 @@ fn read_expected_survivors(path: &Path) -> Result<BTreeSet<String>, String> {
         .collect())
 }
 
-/// What a checked-in baseline says about this run.
+/// Survivors this run found that the baseline does not list: a test gap that
+/// appeared.
 ///
-/// Both directions are a failure. A new survivor is a test gap that appeared. A
-/// mutant that no longer survives means the baseline is stale, and a stale
-/// baseline quietly stops being a guarantee -- it would keep excusing a mutant
-/// that is now covered while nobody notices the file has rotted.
-fn compare_expected_survivors(expected: &BTreeSet<String>, actual: &[String]) -> Vec<String> {
-    let actual_set: BTreeSet<&str> = actual.iter().map(String::as_str).collect();
-    let mut problems = Vec::new();
-
-    let new: Vec<&str> = actual_set
+/// Sound however narrow the run was. A mutant that was evaluated and survived
+/// survived, whether or not its siblings were skipped.
+fn unlisted_survivors(expected: &BTreeSet<String>, actual: &[String]) -> Option<String> {
+    let new: BTreeSet<&str> = actual
         .iter()
-        .filter(|name| !expected.contains(**name))
-        .copied()
+        .map(String::as_str)
+        .filter(|name| !expected.contains(*name))
         .collect();
-    if !new.is_empty() {
-        problems.push(format!(
-            "{} mutant(s) survived that the baseline does not list:\n{}",
-            new.len(),
-            new.iter()
-                .map(|name| format!("  + {}", name))
-                .collect::<Vec<_>>()
-                .join("\n")
-        ));
+    if new.is_empty() {
+        return None;
     }
+    Some(format!(
+        "{} mutant(s) survived that the baseline does not list:\n{}",
+        new.len(),
+        new.iter()
+            .map(|name| format!("  + {}", name))
+            .collect::<Vec<_>>()
+            .join("\n")
+    ))
+}
 
+/// Baseline entries that did not survive this run: the file has rotted.
+///
+/// A stale baseline quietly stops being a guarantee -- it would keep excusing a
+/// mutant that is now covered while nobody notices.
+///
+/// Only sound for a run that evaluated *every* mutant. Sharding, `in_diff` and
+/// the Bazel deadline all leave listed mutants unevaluated, and an unevaluated
+/// mutant is indistinguishable here from one that is now caught.
+fn absent_baseline_entries(expected: &BTreeSet<String>, actual: &[String]) -> Option<String> {
+    let actual_set: BTreeSet<&str> = actual.iter().map(String::as_str).collect();
     let fixed: Vec<&str> = expected
         .iter()
         .filter(|name| !actual_set.contains(name.as_str()))
         .map(String::as_str)
         .collect();
-    if !fixed.is_empty() {
-        problems.push(format!(
-            "{} mutant(s) in the baseline no longer survive:\n{}",
-            fixed.len(),
-            fixed
-                .iter()
-                .map(|name| format!("  - {}", name))
-                .collect::<Vec<_>>()
-                .join("\n")
-        ));
+    if fixed.is_empty() {
+        return None;
     }
-
-    problems
+    Some(format!(
+        "{} mutant(s) in the baseline no longer survive:\n{}",
+        fixed.len(),
+        fixed
+            .iter()
+            .map(|name| format!("  - {}", name))
+            .collect::<Vec<_>>()
+            .join("\n")
+    ))
 }
 
 /// The shard Bazel assigned this invocation, if `shard_count` is set.
@@ -2157,8 +2229,12 @@ fn acknowledge_sharding() -> Result<(), String> {
 /// Both narrowings are *selection*: a mutant another shard owns, or one the
 /// diff does not touch, is neither caught nor missed and simply does not appear
 /// in this run's score.
-fn select_mutants(args: &Args, mutants: Vec<Mutant>) -> Result<Vec<Mutant>, String> {
+fn select_mutants(args: &Args, mutants: Vec<Mutant>) -> Result<(Vec<Mutant>, Vec<String>), String> {
     let mut mutants = mutants;
+    // Why this invocation evaluates less than the whole mutant set. Empty means
+    // it evaluates all of it, which is what a checked-in baseline needs in
+    // order to conclude anything from a mutant's *absence* from the survivors.
+    let mut narrowed_by: Vec<String> = Vec::new();
 
     if let Some(diff_path) = &args.in_diff {
         let diff = fs::read(diff_path)
@@ -2167,6 +2243,7 @@ fn select_mutants(args: &Args, mutants: Vec<Mutant>) -> Result<Vec<Mutant>, Stri
         // Rust must be UTF-8, so lossy decoding cannot lose anything relevant.
         let diff = String::from_utf8_lossy(&diff);
         let total = mutants.len();
+        narrowed_by.push(format!("`in_diff` limits it to {}", diff_path.display()));
         mutants = match select::select_in_diff(mutants, &diff) {
             DiffSelection::Selected(selected) => {
                 println!(
@@ -2197,6 +2274,10 @@ fn select_mutants(args: &Args, mutants: Vec<Mutant>) -> Result<Vec<Mutant>, Stri
     if let Some(shard) = bazel_shard() {
         let shard = shard?;
         let total = mutants.len();
+        // Numbered as the line just below prints it, rather than 1-based: two
+        // spellings of the same shard in one run's output is worse than odd
+        // English.
+        narrowed_by.push(format!("this is shard {} of {}", shard.k, shard.n));
         mutants = args.sharding.select(shard, mutants);
         println!(
             "Shard {} of {}: evaluating {} of {} mutants.",
@@ -2207,7 +2288,7 @@ fn select_mutants(args: &Args, mutants: Vec<Mutant>) -> Result<Vec<Mutant>, Stri
         );
     }
 
-    Ok(mutants)
+    Ok((mutants, narrowed_by))
 }
 
 /// When Bazel will kill this test, less a margin.
@@ -2316,7 +2397,7 @@ fn run() -> i32 {
 
     // Sharding and `in_diff` narrow the list *before* anything is staged, so
     // work is only set up for the mutants this invocation actually owns.
-    let mutants = bail!(select_mutants(&args, mutants));
+    let (mutants, mut narrowed_by) = bail!(select_mutants(&args, mutants));
 
     let plan = match &args.plan_file {
         Some(plan_file) => bail!(Plan::load(plan_file)),
@@ -2439,12 +2520,20 @@ fn run() -> i32 {
     if !not_run.is_empty() {
         println!();
         println!(
-            "WARNING: {} mutant(s) were not run because the Bazel test timeout was approaching.",
+            "{} mutant(s) were not run because the Bazel test timeout was approaching.",
             not_run.len()
         );
         println!(
             "  Raise `timeout`/`size` on this target, or shard it with `shard_count`, for full coverage."
         );
+        println!(
+            "  They are listed in not_run.txt. Drop `\"{}\"` from `fail_on` to accept a partial run.",
+            NOT_RUN_KEY
+        );
+        narrowed_by.push(format!(
+            "the Bazel test deadline cut {} mutant(s) short",
+            not_run.len()
+        ));
     }
 
     if let Err(e) = output.finish(&lab, &not_run, lab.exit_code()) {
@@ -2460,6 +2549,20 @@ fn run() -> i32 {
     // The `.update` target's half of the contract: rewrite the baseline from
     // this run and say nothing about whether it passed.
     if let Some(destination) = std::env::var_os(UPDATE_EXPECTED_SURVIVORS_ENV) {
+        // A partial run knows about a fraction of the survivors, and the file
+        // is rewritten wholesale. Writing it would delete every survivor this
+        // invocation did not evaluate -- silently shrinking the one file whose
+        // whole purpose is to be a stable, complete record.
+        if !narrowed_by.is_empty() {
+            eprintln!();
+            eprintln!(
+                "Refusing to rewrite the baseline from a partial run: {}.",
+                narrowed_by.join("; ")
+            );
+            eprintln!("  It records the survivors of one run, so this would drop every mutant");
+            eprintln!("  the run did not evaluate.");
+            return ExitCode::Usage as i32;
+        }
         let destination = PathBuf::from(destination);
         // A generated header, because the file is rewritten wholesale and a
         // hand-written one would be lost on the first update.
@@ -2498,7 +2601,26 @@ fn run() -> i32 {
                 return ExitCode::Software as i32;
             }
         };
-        let problems = compare_expected_survivors(&expected, &survivors);
+        let mut problems = Vec::new();
+        if let Some(block) = unlisted_survivors(&expected, &survivors) {
+            problems.push(block);
+        }
+        if narrowed_by.is_empty() {
+            if let Some(block) = absent_baseline_entries(&expected, &survivors) {
+                problems.push(block);
+            }
+        } else {
+            // Half the gate still holds: a mutant that was evaluated and
+            // survived is a real regression whatever else was skipped. The
+            // other half cannot be checked, because a listed mutant that was
+            // never evaluated looks exactly like one that is now caught.
+            println!();
+            println!(
+                "Not checking the baseline for mutants that no longer survive: {}.",
+                narrowed_by.join("; ")
+            );
+            println!("  A new survivor still fails this target.");
+        }
         if !problems.is_empty() {
             failed = true;
             eprintln!();
@@ -2520,7 +2642,7 @@ fn run() -> i32 {
     }
 
     let fail_on = args.effective_fail_on();
-    let triggered = triggered_fail_on(&lab, &fail_on);
+    let triggered = triggered_fail_on(&lab, not_run.len(), &fail_on);
     if !triggered.is_empty() {
         failed = true;
         eprintln!();
@@ -2954,10 +3076,188 @@ mod tests {
             .into_iter()
             .collect();
         // An unviable mutant does not fail the target by default.
-        assert!(triggered_fail_on(&lab, &default_fail_on).is_empty());
+        assert!(triggered_fail_on(&lab, 0, &default_fail_on).is_empty());
 
         let strict: BTreeSet<String> = ["unviable".to_string()].into_iter().collect();
-        assert_eq!(triggered_fail_on(&lab, &strict), vec!["1 unviable"]);
+        assert_eq!(triggered_fail_on(&lab, 0, &strict), vec!["1 unviable"]);
+    }
+
+    fn test_phase(output: &str) -> PhaseResult {
+        PhaseResult {
+            phase: Phase::Test,
+            duration: Duration::from_secs(1),
+            process_status: Exit::Success,
+            argv: vec!["test_binary".to_string()],
+            output: output.to_string(),
+        }
+    }
+
+    fn baseline_of(phases: Vec<PhaseResult>) -> ScenarioOutcome {
+        ScenarioOutcome::new(Scenario::Baseline, phases)
+    }
+
+    #[test]
+    fn a_baseline_that_ran_no_tests_is_caught() {
+        // libtest's own wording for an empty binary. Without this the campaign
+        // reports a full set of MISSED against a suite that never ran.
+        let baseline = baseline_of(vec![test_phase(
+            "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored\n",
+        )]);
+        assert!(baseline_ran_no_tests(&baseline));
+    }
+
+    #[test]
+    fn a_baseline_that_ran_tests_is_not_flagged() {
+        let baseline = baseline_of(vec![test_phase(
+            "\nrunning 2 tests\ntest tests::adds ... ok\n\ntest result: ok. 2 passed\n",
+        )]);
+        assert!(!baseline_ran_no_tests(&baseline));
+
+        // Singular, which libtest uses for exactly one.
+        let one = baseline_of(vec![test_phase(
+            "running 1 test\ntest result: ok. 1 passed\n",
+        )]);
+        assert!(!baseline_ran_no_tests(&one));
+    }
+
+    #[test]
+    fn a_harness_that_says_nothing_recognisable_is_left_alone() {
+        // The check fires on libtest positively reporting zero, never on the
+        // absence of a report: a custom harness prints whatever it likes, and
+        // guessing from silence would fail working configurations.
+        let baseline = baseline_of(vec![test_phase("PASS: everything is fine\n")]);
+        assert!(!baseline_ran_no_tests(&baseline));
+        assert!(!baseline_ran_no_tests(&baseline_of(vec![test_phase(
+            "no output"
+        )])));
+    }
+
+    #[test]
+    fn one_test_target_running_something_is_enough() {
+        // A multi-node plan runs one test phase per `test_targets` entry. The
+        // invariant is that the campaign can catch a mutant at all, not that
+        // every listed target contributes to catching it.
+        let baseline = baseline_of(vec![
+            test_phase("running 0 tests\n"),
+            test_phase("running 3 tests\n"),
+        ]);
+        assert!(!baseline_ran_no_tests(&baseline));
+    }
+
+    #[test]
+    fn build_output_is_not_mistaken_for_a_test_report() {
+        // Build phases carry rustc's output, which has its own vocabulary.
+        let baseline = baseline_of(vec![
+            PhaseResult {
+                phase: Phase::Build,
+                duration: Duration::from_secs(1),
+                process_status: Exit::Success,
+                argv: vec!["rustc".to_string()],
+                output: "running 0 tests\n".to_string(),
+            },
+            test_phase("running 4 tests\n"),
+        ]);
+        assert!(!baseline_ran_no_tests(&baseline));
+    }
+
+    fn baseline(entries: &[&str]) -> BTreeSet<String> {
+        entries.iter().map(|e| (*e).to_string()).collect()
+    }
+
+    fn survivors(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| (*n).to_string()).collect()
+    }
+
+    #[test]
+    fn a_survivor_the_baseline_does_not_list_is_a_regression() {
+        let expected = baseline(&["src/lib.rs: replace add"]);
+        let block = unlisted_survivors(&expected, &survivors(&["src/lib.rs: replace sub"]))
+            .expect("an unlisted survivor is a problem");
+        assert!(block.contains("does not list"), "{block}");
+        assert!(block.contains("  + src/lib.rs: replace sub"), "{block}");
+
+        // Listed survivors are the whole point of the file; they are not
+        // problems.
+        assert!(unlisted_survivors(&expected, &survivors(&["src/lib.rs: replace add"])).is_none());
+        assert!(unlisted_survivors(&expected, &[]).is_none());
+    }
+
+    #[test]
+    fn a_baseline_entry_that_did_not_survive_means_the_file_rotted() {
+        let expected = baseline(&["src/lib.rs: replace add", "src/lib.rs: replace sub"]);
+        let block = absent_baseline_entries(&expected, &survivors(&["src/lib.rs: replace add"]))
+            .expect("a listed mutant that no longer survives is a problem");
+        assert!(block.contains("no longer survive"), "{block}");
+        assert!(block.contains("  - src/lib.rs: replace sub"), "{block}");
+
+        assert!(absent_baseline_entries(
+            &expected,
+            &survivors(&["src/lib.rs: replace add", "src/lib.rs: replace sub"])
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn the_two_baseline_directions_are_independent() {
+        // The split exists so that a narrowed run can keep the first check and
+        // drop the second: a mutant that was evaluated and survived is a real
+        // regression however few of its siblings ran, but a mutant that is
+        // merely *absent* from a partial run says nothing at all.
+        let expected = baseline(&["src/lib.rs: replace add"]);
+        let actual = survivors(&["src/lib.rs: replace sub"]);
+
+        assert!(unlisted_survivors(&expected, &actual).is_some());
+        assert!(absent_baseline_entries(&expected, &actual).is_some());
+
+        // The shape a shard produces: it evaluated a slice that happened to
+        // contain no listed mutant. Only the second check fires, which is
+        // exactly the one a narrowed run must not run.
+        assert!(unlisted_survivors(&expected, &[]).is_none());
+        assert!(absent_baseline_entries(&expected, &[]).is_some());
+    }
+
+    #[test]
+    fn mutants_the_deadline_cut_off_fail_the_target() {
+        // A run that evaluated a fraction of its mutants and reported nothing
+        // wrong is the worst result this tool can produce: it looks exactly
+        // like a healthy one. `not_run` is in the default `fail_on` so an
+        // undersized `timeout`/`size` cannot stay green indefinitely.
+        let lab = LabOutcome::new();
+        let default_fail_on: BTreeSet<String> = [
+            "missed".to_string(),
+            "timeout".to_string(),
+            NOT_RUN_KEY.to_string(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            triggered_fail_on(&lab, 7, &default_fail_on),
+            vec!["7 not_run".to_string()]
+        );
+
+        // And can be opted out of, for a target that deliberately samples.
+        let lenient: BTreeSet<String> = ["missed".to_string()].into_iter().collect();
+        assert!(triggered_fail_on(&lab, 7, &lenient).is_empty());
+
+        // Nothing skipped, nothing reported.
+        assert!(triggered_fail_on(&lab, 0, &default_fail_on).is_empty());
+    }
+
+    #[test]
+    fn not_run_is_reported_after_the_scored_outcomes() {
+        // Appended last so that adding it did not reorder the existing message.
+        let mut lab = LabOutcome::new();
+        lab.add(ScenarioOutcome::new(
+            Scenario::Mutant(sample_mutant("src/lib.rs")),
+            passing(),
+        ));
+        let fail_on: BTreeSet<String> = ["missed".to_string(), NOT_RUN_KEY.to_string()]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            triggered_fail_on(&lab, 2, &fail_on),
+            vec!["1 missed".to_string(), "2 not_run".to_string()]
+        );
     }
 
     #[test]
@@ -2976,7 +3276,7 @@ mod tests {
             .into_iter()
             .collect();
         assert_eq!(
-            triggered_fail_on(&lab, &fail_on),
+            triggered_fail_on(&lab, 0, &fail_on),
             vec!["1 missed".to_string(), "1 timeout".to_string()]
         );
     }

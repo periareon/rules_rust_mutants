@@ -86,3 +86,40 @@ Two things can leave a mutant unscored, and neither is `MISSED`:
 
 In both cases the mutant is neither caught nor missed, and does not appear in
 the score.
+
+The two differ in whether they are your intent. Selection is: you asked for a
+shard, or for a diff. The deadline is not — it means the target could not finish
+the work it was given, and a target that never finishes evaluates a handful of
+mutants, reports no problems, and passes. That is indistinguishable from a
+healthy run, so `not_run` is in the default `fail_on`:
+
+```text
+3 mutant(s) were not run because the Bazel test timeout was approaching.
+  Raise `timeout`/`size` on this target, or shard it with `shard_count`, for full coverage.
+  They are listed in not_run.txt. Drop `"not_run"` from `fail_on` to accept a partial run.
+```
+
+Raising `size`/`timeout` or adding `shard_count` is almost always the right
+answer. Drop `not_run` from `fail_on` only for a target that deliberately
+samples.
+
+## Baselines that cannot mean anything
+
+Before any mutant runs, the baseline scenario compiles the crate unmutated and
+runs its tests. Two ways it can fail:
+
+- **The tests fail.** Nothing after that would mean anything, so the campaign
+  stops and reports `MUTANTS_EXIT_CODE: 4 (BaselineFailed)`.
+- **The tests pass, having run nothing.** A libtest binary with no tests in it
+  exits 0. Every mutant would then be reported `MISSED` against a suite that
+  could never have caught one — which reads exactly like a crate whose tests are
+  weak, rather than one that has none. This is rejected the same way.
+
+  The usual causes are a crate with no inline `#[cfg(test)]` tests and no
+  `test_targets`, or a crate whose tests are not `#[test]` functions and which
+  therefore needs `use_libtest_harness = False`. That setting is read from the
+  target named by `crate`, so a `rust_test(use_libtest_harness = False)` already
+  works without restating it.
+
+  The check fires only on libtest reporting zero tests, never on the absence of
+  a report, so a harness that prints something else entirely is left alone.

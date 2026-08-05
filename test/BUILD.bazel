@@ -2,7 +2,11 @@ load("@rules_itest//:itest.bzl", "itest_service", "service_test")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_lint_config", "rust_proc_macro", "rust_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//:defs.bzl", "rust_mutation_test")
-load(":analysis_tests.bzl", "unreachable_test_target_test")
+load(
+    ":analysis_tests.bzl",
+    "diff_scoped_baseline_test",
+    "unreachable_test_target_test",
+)
 
 rust_lint_config(
     name = "mutation_fixture_lints",
@@ -309,6 +313,23 @@ unreachable_test_target_test(
     target_under_test = ":unreachable_test_target_subject",
 )
 
+# A diff-scoped run evaluates only the mutants the diff touches, so every other
+# entry in the baseline would read as no longer surviving -- and `.update` would
+# rewrite the file down to just the diff's mutants.
+rust_mutation_test(
+    name = "diff_scoped_baseline_subject",
+    crate = ":survivor_example",
+    expected_survivors = "expected_survivors.txt",
+    in_diff = "in_diff/math_only.diff",
+    tags = ["manual"],
+)
+
+diff_scoped_baseline_test(
+    name = "diff_scoped_baseline_test",
+    size = "small",
+    target_under_test = ":diff_scoped_baseline_subject",
+)
+
 # A test target whose harness falls over. The mutants must not be scored
 # CAUGHT: the tests never ran.
 rust_library(
@@ -515,6 +536,48 @@ rust_mutation_test(
     size = "small",
     allow_survivors = True,
     crate = ":runtime_data_example",
+)
+
+# A crate with no tests at all. The test binary exits 0 having run nothing, so
+# every mutant would be scored MISSED against a suite that could never catch
+# one. The baseline has to reject it.
+rust_library(
+    name = "no_tests_example",
+    srcs = ["no_tests/lib.rs"],
+    edition = "2021",
+    lint_config = ":mutation_fixture_lints",
+)
+
+rust_mutation_test(
+    name = "no_tests_example_mutation_test",
+    size = "small",
+    crate = ":no_tests_example",
+    tags = ["manual"],
+)
+
+# A crate that supplies its own `main` instead of using libtest. The setting
+# lives on the `rust_test`, and the mutation target must read it from there:
+# compiling this with `--test` yields a binary that finds no `#[test]`
+# functions, exits 0, and scores every mutant MISSED.
+rust_library(
+    name = "custom_harness_example",
+    srcs = ["custom_harness/lib.rs"],
+    edition = "2021",
+    lint_config = ":mutation_fixture_lints",
+)
+
+rust_test(
+    name = "custom_harness_test",
+    size = "small",
+    crate = ":custom_harness_example",
+    lint_config = ":mutation_fixture_lints",
+    use_libtest_harness = False,
+)
+
+rust_mutation_test(
+    name = "custom_harness_mutation_test",
+    size = "small",
+    crate = ":custom_harness_test",
 )
 
 # The crate's own `crate_features` become `--cfg feature="..."` on the real
@@ -776,6 +839,16 @@ sh_test(
 )
 
 sh_test(
+    name = "deadline_not_run_test",
+    size = "medium",
+    srcs = ["deadline_not_run_test.sh"],
+    data = [
+        ":multifile_example_mutation_test",
+        ":shardable_mutation_test",
+    ],
+)
+
+sh_test(
     name = "crate_compile_parity_test",
     size = "medium",
     srcs = ["crate_compile_parity_test.sh"],
@@ -851,9 +924,13 @@ sh_test(
 
 sh_test(
     name = "baseline_failure_handling_test",
-    size = "small",
+    size = "medium",
     srcs = ["baseline_failure_handling_test.sh"],
-    data = [":failing_baseline_mutation_test"],
+    data = [
+        ":custom_harness_mutation_test",
+        ":failing_baseline_mutation_test",
+        ":no_tests_example_mutation_test",
+    ],
 )
 
 sh_test(

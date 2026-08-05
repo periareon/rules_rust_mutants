@@ -131,7 +131,8 @@ rust_mutation_test(
 If a run is about to exceed Bazel's `TEST_TIMEOUT`, the runner stops starting
 new scenarios and reports what it skipped, rather than being SIGKILLed with no
 report at all. Skipped mutants are listed in `not_run.txt` and are scored as
-neither caught nor missed.
+neither caught nor missed — and they fail the target, since `not_run` is in the
+default `fail_on`. A target that cannot finish is not a target that passed.
 
 **Watch out for inherited sharding.** `TEST_SHARD_INDEX`, `TEST_TOTAL_SHARDS`
 and `TEST_SHARD_STATUS_FILE` reach child processes through the environment. If
@@ -166,6 +167,24 @@ that is now covered.
 `path: description`, with no `line:col` — line numbers churn whenever anything
 above a mutant is edited, and this file exists to be stable across changes that
 have nothing to do with the mutant it names.
+
+**A baseline needs a run that evaluates every mutant.** The second direction of
+the gate reads a mutant's *absence* from this run's survivors, so anything that
+narrows the run breaks it:
+
+- `in_diff` is rejected outright at analysis time. The two attributes want
+  opposite things — a diff scopes a run to one change, a baseline is a statement
+  about the whole crate. Put `in_diff` on a pull-request target and keep the
+  baseline on one that runs everything.
+- `shard_count` cannot be rejected, since it arrives through the environment.
+  Each shard drops the "no longer survives" half and says so; a new survivor
+  still fails the shard that found it.
+- A deadline-truncated run drops that half for the same reason (and fails on
+  `not_run` anyway, by default).
+
+`bazel run …​.update` refuses outright when the run was narrowed. The file is
+rewritten wholesale, so writing it from a shard — or from a run the deadline cut
+short — would silently delete every survivor that run did not evaluate.
 
 The older `allow_survivors = True` is the deprecated spelling of "remove
 `missed` from `fail_on`". It still works.

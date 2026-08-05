@@ -134,6 +134,9 @@ def crate_rule_attrs(ctx):
         rustc_flags = tuple(getattr(ctx.rule.attr, "rustc_flags", [])),
         data = tuple(getattr(ctx.rule.attr, "data", [])),
         data_files = tuple(getattr(ctx.rule.files, "data", [])),
+        # Absent on `rust_library`, where `True` is also the right answer: a
+        # library's inline `#[cfg(test)]` tests are libtest tests.
+        use_libtest_harness = getattr(ctx.rule.attr, "use_libtest_harness", True),
     )
 
 def stripped_path(file):
@@ -429,6 +432,14 @@ def compile_model(
             "data": list(crate_attrs.data),
             "rustc_flags": list(crate_attrs.rustc_flags) +
                            list(getattr(rule_attr, "rustc_flags", [])),
+            # Either side may opt out of the libtest harness; neither can force
+            # it back on. `--test` given to a crate that supplies its own `main`
+            # produces a binary with no entry point, and the default is `True`,
+            # so a `False` anywhere is always the deliberate answer.
+            "use_libtest_harness": (
+                crate_attrs.use_libtest_harness and
+                getattr(rule_attr, "use_libtest_harness", True)
+            ),
         })
         compile_files = with_fields(rule_files, {
             "data": list(crate_attrs.data_files),
@@ -443,9 +454,12 @@ def compile_model(
     cc_toolchain, feature_configuration = find_cc_toolchain(ctx)
 
     # `--test` unless the crate opted out of the libtest harness, in which case
-    # rules_rust compiles with `--cfg test` instead. Hardcoding `--test` here
-    # would silently produce a binary with no `main` for such crates.
-    rust_flags = list(extra_rust_flags or []) + get_rust_test_flags(rule_attr)
+    # rules_rust compiles with `--cfg test` instead. Read off `compile_attr`, so
+    # the answer comes from the crate under test rather than from this rule --
+    # `--test` given to a crate with its own `main` produces a binary with no
+    # entry point, and one compiled from a crate whose tests are not `#[test]`
+    # runs nothing at all and scores every mutant MISSED.
+    rust_flags = list(extra_rust_flags or []) + get_rust_test_flags(compile_attr)
 
     # The crate's own `lint_config`, which reaches us through `LintsInfo`.
     lint_rust_flags, lint_files = lint_flags_and_files(crate_target)
