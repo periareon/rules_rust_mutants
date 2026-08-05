@@ -774,6 +774,12 @@ _expected_survivors_update = rule(
     executable = True,
 )
 
+# The rule behind the `rust_mutation_test` macro, under a name stardoc can pick
+# up: a macro's `**kwargs` is opaque to it, so without this the generated
+# attribute reference would be empty. Consumers load the macro from
+# `//:defs.bzl`; nothing should depend on this name.
+rust_mutation_test_attributes = _rust_mutation_test
+
 def rust_mutation_test(name, expected_survivors = None, **kwargs):
     """Mutation testing for a Rust library crate.
 

@@ -11,9 +11,22 @@ stardoc(
     deps = ["//:bzl_lib"],
 )
 
+# The attribute reference. `rust_mutation_test` is exported as a macro, and
+# stardoc cannot see through `**kwargs`, so the underlying rule is documented
+# directly.
+stardoc(
+    name = "attributes",
+    out = "src/attributes.md",
+    input = "//private:mutation_test.bzl",
+    table_of_contents_template = "@stardoc//stardoc:templates/markdown_tables/table_of_contents.vm",
+    tags = ["manual"],
+    deps = ["//private:bzl_lib"],
+)
+
 mdbook(
     name = "book",
     srcs = glob(["src/**/*.md"]) + [
+        ":attributes",
         ":rules",
     ],
     book = "book.toml",

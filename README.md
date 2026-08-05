@@ -17,7 +17,8 @@ Primary API docs are in [`defs.bzl`](./defs.bzl) and generated site docs
 3. Enumerates mutants with `cargo-mutants` JSON output.
 4. Stages crate sources and compile-time input files.
 5. Runs a baseline compile+test.
-6. Runs compile+test for each mutant.
+6. Runs compile+test for each mutant — recompiling whatever the mutation's ABI
+   change reaches, if `test_targets` is set.
 7. Scores each mutant using cargo-mutants' outcome taxonomy.
 
 ## Outcomes
@@ -125,7 +126,68 @@ default, so when both are given `allow_survivors` wins.
 cargo-mutants matches it against a mutant name whose path is a bare basename
 (`lib.rs:2:5: ...`), because `--Zmutate-file` roots the tree at the mutated
 file's own directory. A pattern anchored on a workspace-relative path can
-therefore never match, even though the runner rewrites the names it prints.
+therefore never match, even though the runner rewrites the names it prints. Use
+the `file`/`exclude` globs for path filtering.
+
+## Running your own test targets
+
+By default only the crate's inline `#[cfg(test)]` tests run. `test_targets` runs
+real Bazel test targets instead — an integration test in a separate `rust_test`,
+or anything wrapping a test binary, such as rules_itest's `service_test`:
+
+```python
+rust_mutation_test(
+    name = "my_lib_mutation_test",
+    crate = ":my_lib",
+    test_targets = [":my_lib_integration_test"],
+)
+```
+
+For each mutant, every crate between the mutated one and each listed target is
+recompiled — rustc's Strict Version Hash rejects a stale intermediate — and the
+targets then run against a runfiles tree with the rebuilt artifacts substituted
+in. With `test_targets` set the inline tests no longer run automatically; list
+the `rust_test(crate = ...)` target that wraps them to keep them.
+
+See [the docs](./docs/src/test_targets.md) for the shapes that work, the test
+environment each run gets, and the configurations the rule rejects at analysis
+time.
+
+## Keeping runs affordable
+
+A campaign is one compile-and-test cycle per mutant. Four independent levers:
+
+- `jobs` — evaluate several mutants at a time in one invocation. Each worker
+  gets its own staged tree, `HOME` and `CARGO_HOME`; results are still reported
+  in mutant order.
+- Bazel's own `shard_count` — split the campaign across parallel invocations.
+  Each shard caches independently and works on RBE. `sharding` picks `slice`
+  (the default) or `round-robin`.
+- `in_diff` — for pull-request checks, test only mutants on lines a unified diff
+  changes.
+- `test_timeout_secs` and friends — bound a mutant that loops forever.
+
+If you invoke a mutation test from another test target that has a `shard_count`,
+`unset TEST_SHARD_INDEX TEST_TOTAL_SHARDS TEST_SHARD_STATUS_FILE` first: those
+reach child processes through the environment, and the mutation test would
+otherwise silently run a fraction of its mutants.
+
+## Living with existing survivors
+
+A crate that already has gaps cannot adopt `fail_on = ["missed"]` in one step.
+`expected_survivors` takes a checked-in list and uses it as the gate:
+
+```python
+rust_mutation_test(
+    name = "my_lib_mutation_test",
+    crate = ":my_lib",
+    expected_survivors = "expected_survivors.txt",
+)
+```
+
+The build fails if a mutant survives that is not listed, *and* if a listed
+mutant no longer survives — a baseline that only ever grows quietly stops being
+a guarantee. `bazel run //your:my_lib_mutation_test.update` regenerates it.
 
 ## Tooling Model
 

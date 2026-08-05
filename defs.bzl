@@ -2,9 +2,9 @@
 
 Mutation testing for Rust crates built with rules_rust.
 
-`rust_mutation_test` enumerates source-level mutations for a `rust_library`,
-compiles each mutant with the same rustc configuration as `rust_test`, and
-runs the crate's inline `#[cfg(test)]` tests against each mutant.
+`rust_mutation_test` enumerates source-level mutations of a crate, recompiles
+each mutant with the same rustc configuration rules_rust would use, runs your
+tests against it, and reports which mutations the tests noticed.
 
 ## Rules
 
@@ -53,18 +53,68 @@ Run with:
 bazel test //:my_lib_mutation_test --test_output=all
 ```
 
+## Outcomes
+
+Mutants are scored with cargo-mutants' taxonomy:
+
+| Outcome    | Meaning                                                  |
+| ---------- | -------------------------------------------------------- |
+| `CAUGHT`   | The mutant compiled and the tests failed.                 |
+| `MISSED`   | The mutant compiled and the tests passed — a test gap.    |
+| `UNVIABLE` | The mutant did not compile. Excluded from the score.      |
+| `TIMEOUT`  | The build or the tests exceeded their timeout.            |
+| `SUCCESS`  | A non-mutant scenario succeeded.                          |
+| `FAILURE`  | An outcome that fit none of the above; should be rare.    |
+
+An unviable mutant is deliberately not counted as caught: failing to compile
+says nothing about whether the tests would have noticed the behaviour change,
+so counting it would make a crate look better the more of its mutants fail to
+build. The score is reported over viable mutants only, with the denominator
+printed.
+
+`fail_on` selects which of these fail the Bazel target; it defaults to
+`["missed", "timeout"]`. Every run also prints `MUTANTS_EXIT_CODE`, the exit
+code cargo-mutants itself would have returned, since Bazel can only report
+pass/fail.
+
+## Which tests run
+
+By default the crate's own inline `#[cfg(test)]` tests are compiled into a
+synthesized test binary and run against each mutant.
+
+`test_targets` runs real Bazel test targets instead — an integration test in a
+separate `rust_test`, or anything that merely wraps a test binary. For each
+mutant, every crate between the mutated one and each listed target is
+recompiled, and the targets then run against a runfiles tree with the rebuilt
+artifacts substituted in.
+
+```python
+rust_mutation_test(
+    name = "my_lib_mutation_test",
+    crate = ":my_lib",
+    test_targets = [
+        ":my_lib_test",           # rust_test(crate = ":my_lib")
+        ":my_lib_integration",    # rust_test(deps = [":my_lib"])
+        ":my_lib_service_test",   # rules_itest service_test
+    ],
+)
+```
+
+## Selecting and gating
+
+- `expected_survivors` gates on a checked-in list of mutants known to survive,
+  instead of on `missed`. `bazel run //your:target.update` regenerates it.
+- `in_diff` restricts a run to mutants on lines a unified diff changes.
+- Bazel's own `shard_count` splits a campaign across parallel invocations.
+- `jobs` evaluates several mutants at a time within one invocation.
+
 ## Behavior Notes
 
-- Mutation generation uses `cargo-mutants` JSON output.
 - Mutation enumeration uses
   `cargo mutants --list --json --diff --Zmutate-file ...`.
-- Rustc params are generated from rules_rust's canonical argument-construction
-  pipeline (`collect_inputs` + `construct_arguments`).
 - `mutants_config` is forwarded as `cargo mutants --config <path>`.
-- By default, survived mutants fail the Bazel test target.
-- `allow_survivors = True` reports survivors without failing.
-- `expected_survivors` gates on a checked-in list instead, and brings a
-  `<name>.update` target along to regenerate it.
+- Baseline and infrastructure failures fail the Bazel target immediately; they
+  are not mutation results.
 - If mutation generation produces zero mutants, the Bazel target succeeds and
   prints `No mutations generated.`.
 
