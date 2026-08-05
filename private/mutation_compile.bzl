@@ -1,0 +1,396 @@
+"""Shared compile-model construction for mutation testing.
+
+Everything in here has to work identically from a rule implementation and from
+an aspect implementation, because `rust_mutation_test` needs the compile model
+for the crate it mutates *and* for every node it has to rebuild when a mutant
+changes that crate's ABI.
+
+The two differ only in where the rule's own attributes live: a rule sees them
+on `ctx.attr`/`ctx.file`/`ctx.files`, an aspect sees them on `ctx.rule.attr`/
+`ctx.rule.file`/`ctx.rule.files` while `ctx.attr` holds the *aspect's*
+attributes. So the entry points here take those explicitly rather than reading
+them off `ctx`. `rules_rust`'s own `clippy.bzl` calls `collect_deps` /
+`collect_inputs` / `construct_arguments` from an aspect exactly this way, and
+`collect_inputs`' docstring documents the aspect case.
+"""
+
+# buildifier: disable=bzl-visibility
+load("@rules_rust//rust/private:common.bzl", "rust_common")
+
+# buildifier: disable=bzl-visibility
+load("@rules_rust//rust/private:providers.bzl", "LintsInfo")
+
+# buildifier: disable=bzl-visibility
+load("@rules_rust//rust/private:rust.bzl", "get_rust_test_flags")
+
+# buildifier: disable=bzl-visibility
+load(
+    "@rules_rust//rust/private:rustc.bzl",
+    "collect_deps",
+    "collect_inputs",
+    "construct_arguments",
+)
+
+# buildifier: disable=bzl-visibility
+load(
+    "@rules_rust//rust/private:utils.bzl",
+    "determine_output_hash",
+    "find_cc_toolchain",
+    "find_toolchain",
+)
+
+# The runner replaces this token in the params file with the crate-root path
+# inside the per-mutant temp directory. Must match `CRATE_ROOT_PLACEHOLDER` in
+# runner.rs.
+CRATE_ROOT_PLACEHOLDER = "__MUTATION_CRATE_ROOT__"
+
+def stripped_path(file):
+    """The path a rustc argument mentioning `file` will have in the params file.
+
+    `construct_arguments` emits execroot-relative paths like
+    `bazel-out/k8-fastbuild/bin/pkg/libfoo.rlib`. The runner executes from
+    runfiles, so `mutation_args_writer.rs` strips the configuration root off
+    every argument, leaving `pkg/libfoo.rlib`.
+
+    This reproduces that transformation in Starlark. The whole substitution
+    scheme rests on the two agreeing: the plan records these strings, and the
+    runner matches `--extern=` and `-Ldependency=` arguments against them.
+    `//test:mutation_plan_invariant_test` is the cheap guarantee that they do.
+
+    Note this is deliberately *not* `short_path`: a file in an external
+    repository has a `short_path` of `../repo/pkg/x` but appears in rustc args
+    as `external/repo/pkg/x`, which is why the runner creates an `external`
+    symlink next to the runfiles root.
+
+    Args:
+        file (File): The file to compute a runtime-relative path for.
+
+    Returns:
+        str: The path as it appears in the generated params file.
+    """
+    root = file.root.path
+    if root and file.path.startswith(root + "/"):
+        return file.path[len(root) + 1:]
+    return file.path
+
+def collect_root_prefixes(files):
+    """Collect the configuration roots that must be stripped from rustc args.
+
+    Args:
+        files (list[File]): Files whose roots should be stripped.
+
+    Returns:
+        list[str]: Distinct, non-empty root paths.
+    """
+    seen = {}
+    prefixes = []
+    for f in files:
+        root = f.root.path
+        if not root or root in seen:
+            continue
+        seen[root] = True
+        prefixes.append(root)
+    return prefixes
+
+def dedupe_files(files):
+    """Deduplicate files by `short_path`, preserving order.
+
+    Args:
+        files (list[File]): Files to deduplicate.
+
+    Returns:
+        list[File]: The unique files.
+    """
+    seen = {}
+    unique_files = []
+    for f in files:
+        if f.short_path in seen:
+            continue
+        seen[f.short_path] = True
+        unique_files.append(f)
+    return unique_files
+
+def resolve_crate_info(target):
+    """Resolve `CrateInfo` from a Rust target.
+
+    `rust_test` provides `CrateInfo`; only `staticlib`/`cdylib` targets provide
+    `TestCrateInfo`.
+
+    Args:
+        target (Target): The target to resolve.
+
+    Returns:
+        CrateInfo: The crate info, or None when the target is not a Rust crate.
+    """
+    if rust_common.crate_info in target:
+        return target[rust_common.crate_info]
+    if rust_common.test_crate_info in target:
+        return target[rust_common.test_crate_info].crate
+    return None
+
+def lint_flags_and_files(target):
+    """Extract rustc lint flags contributed by a crate's `lint_config`.
+
+    `rust_library` forwards its `lint_config`'s `LintsInfo` to dependents, which
+    is the only way to see it from here: `lint_config` is an attribute of the
+    crate under test, not of `rust_mutation_test`.
+
+    Without this the mutant compile would be missing the crate's own lint
+    configuration, so a crate that (say) denies a lint would not deny it during
+    mutation testing.
+
+    Args:
+        target (Target): The crate under test.
+
+    Returns:
+        tuple: (list[str] rustc flags, list[File] flag files)
+    """
+    if LintsInfo not in target:
+        return [], []
+    lints = target[LintsInfo]
+    return list(lints.rustc_lint_flags), list(lints.rustc_lint_files)
+
+def build_mutation_test_crate(ctx, crate, toolchain, label):
+    """Create a test-mode `CrateInfo` used only for canonical arg generation.
+
+    This mirrors the crate-level `rust_test(crate = ...)` shape closely enough
+    for `collect_inputs` + `construct_arguments` to produce the same rustc
+    compilation model, while still letting the runner substitute the crate root
+    and binary output per mutant.
+
+    Args:
+        ctx (ctx): The rule or aspect context, used to declare the placeholder.
+        crate (CrateInfo): The crate under test.
+        toolchain (rust_toolchain): The resolved Rust toolchain.
+        label (Label): The label owning the generated files.
+
+    Returns:
+        CrateInfo: A synthetic test crate.
+    """
+    output_hash = determine_output_hash(crate.root, label)
+    placeholder_output = ctx.actions.declare_file(
+        "mutation-{hash}/{name}{ext}".format(
+            hash = output_hash,
+            name = label.name,
+            ext = toolchain.binary_ext,
+        ),
+    )
+
+    # `collect_inputs` may thread this output through transitive input sets.
+    # Materialize a file so Bazel never sees an unresolved declared artifact.
+    ctx.actions.write(placeholder_output, "")
+
+    return rust_common.create_crate_info(
+        name = crate.name,
+        type = "bin",
+        root = crate.root,
+        srcs = crate.srcs,
+        deps = crate.deps,
+        proc_macro_deps = crate.proc_macro_deps,
+        aliases = crate.aliases,
+        output = placeholder_output,
+        edition = crate.edition,
+        rustc_env = dict(getattr(crate, "rustc_env", {})),
+        rustc_env_files = getattr(crate, "rustc_env_files", []),
+        is_test = True,
+        data = getattr(crate, "data", depset([])),
+        compile_data = crate.compile_data,
+        compile_data_targets = crate.compile_data_targets,
+        wrapped_crate_type = crate.type,
+        owner = label,
+        cfgs = getattr(crate, "cfgs", []),
+    )
+
+def emit_rustc_params_file(ctx, name, rustc_flags, build_flags_files, compile_inputs, strip_prefixes, args_writer):
+    """Materialize canonical rustc flags into a runtime-ready params file.
+
+    The writer action expands Bazel-generated parameter files and appends
+    build-script rustc flag files (`--arg-file` inputs in process_wrapper mode),
+    then normalizes paths to runfiles-relative form.
+
+    Args:
+        ctx (ctx): The rule or aspect context.
+        name (str): Base name for the generated file.
+        rustc_flags (Args): Canonical rustc flags from `construct_arguments`.
+        build_flags_files (depset[File]): Build-script rustc flag files.
+        compile_inputs (depset[File]): Inputs the writer must be able to read.
+        strip_prefixes (list[str]): Configuration roots to strip.
+        args_writer (FilesToRunProvider): The params writer executable.
+
+    Returns:
+        File: The generated params file.
+    """
+    params_file = ctx.actions.declare_file(name + ".rustc_params")
+
+    writer_args = ctx.actions.args()
+    writer_args.add("--output={}".format(params_file.path))
+    writer_args.add("--crate-root-placeholder={}".format(CRATE_ROOT_PLACEHOLDER))
+    writer_args.add_all(strip_prefixes, format_each = "--strip-prefix=%s")
+    writer_args.add_all(build_flags_files, format_each = "--build-flags-file=%s")
+    writer_args.add("--")
+
+    writer_inputs = depset(transitive = [compile_inputs, build_flags_files])
+    ctx.actions.run(
+        executable = args_writer,
+        inputs = writer_inputs,
+        outputs = [params_file],
+        arguments = [writer_args, rustc_flags],
+        mnemonic = "RustMutationWriteParams",
+        progress_message = "Generating mutation rustc params for %{label}",
+        toolchain = "@rules_rust//rust:toolchain_type",
+    )
+
+    return params_file
+
+def compile_model(
+        ctx,
+        rule_attr,
+        rule_file,
+        rule_files,
+        crate_target,
+        args_writer,
+        name = None,
+        label = None,
+        extra_rust_flags = None):
+    """Build the full mutation compile model for one crate.
+
+    Args:
+        ctx (ctx): The rule or aspect context.
+        rule_attr (struct): The underlying rule's attributes (`ctx.attr` from a
+            rule, `ctx.rule.attr` from an aspect).
+        rule_file (struct): The underlying rule's single-file attributes.
+        rule_files (struct): The underlying rule's file-list attributes.
+        crate_target (Target): The target providing the crate to mutate.
+        args_writer (FilesToRunProvider): The params writer executable.
+        name (str): Base name for generated files. Defaults to the label name.
+        label (Label): Owner label. Defaults to `ctx.label`.
+        extra_rust_flags (list[str]): Extra flags prepended to the rustc
+            invocation, before lint flags.
+
+    Returns:
+        struct: The generated files and the compile inputs needed at runtime.
+    """
+    label = label or ctx.label
+    name = name or label.name
+    toolchain = find_toolchain(ctx)
+
+    crate = resolve_crate_info(crate_target)
+    if not crate:
+        fail("Target {} does not provide CrateInfo".format(crate_target.label))
+
+    mutation_test_crate = build_mutation_test_crate(ctx, crate, toolchain, label)
+    dep_info, build_info, linkstamps = collect_deps(
+        deps = mutation_test_crate.deps.to_list(),
+        proc_macro_deps = mutation_test_crate.proc_macro_deps.to_list(),
+        aliases = mutation_test_crate.aliases,
+    )
+    cc_toolchain, feature_configuration = find_cc_toolchain(ctx)
+
+    # `--test` unless the crate opted out of the libtest harness, in which case
+    # rules_rust compiles with `--cfg test` instead. Hardcoding `--test` here
+    # would silently produce a binary with no `main` for such crates.
+    rust_flags = list(extra_rust_flags or []) + get_rust_test_flags(rule_attr)
+
+    # The crate's own `lint_config`, which reaches us through `LintsInfo`.
+    lint_rust_flags, lint_files = lint_flags_and_files(crate_target)
+    rust_flags = rust_flags + lint_rust_flags
+
+    compile_inputs, out_dir, build_env_files, build_flags_files, linkstamp_outs, ambiguous_libs = collect_inputs(
+        ctx = ctx,
+        file = rule_file,
+        files = rule_files,
+        linkstamps = linkstamps,
+        toolchain = toolchain,
+        cc_toolchain = cc_toolchain,
+        feature_configuration = feature_configuration,
+        crate_info = mutation_test_crate,
+        dep_info = dep_info,
+        build_info = build_info,
+        lint_files = lint_files,
+    )
+
+    rustc_args, rustc_env = construct_arguments(
+        ctx = ctx,
+        attr = rule_attr,
+        file = rule_file,
+        toolchain = toolchain,
+        tool_path = toolchain.rustc.path,
+        cc_toolchain = cc_toolchain,
+        feature_configuration = feature_configuration,
+        crate_info = mutation_test_crate,
+        dep_info = dep_info,
+        linkstamp_outs = linkstamp_outs,
+        ambiguous_libs = ambiguous_libs,
+        output_hash = determine_output_hash(mutation_test_crate.root, label),
+        rust_flags = rust_flags,
+        out_dir = out_dir,
+        build_env_files = build_env_files,
+        build_flags_files = build_flags_files,
+        emit = ["link"],
+        skip_expanding_rustc_env = True,
+    )
+
+    all_src_files = mutation_test_crate.srcs.to_list()
+    if mutation_test_crate.root not in all_src_files:
+        all_src_files.append(mutation_test_crate.root)
+    src_files = [f for f in all_src_files if f.path.endswith(".rs")]
+    input_files = dedupe_files(all_src_files + mutation_test_crate.compile_data.to_list())
+
+    sources_file = ctx.actions.declare_file(name + ".sources")
+    ctx.actions.write(
+        output = sources_file,
+        content = "\n".join([f.short_path for f in src_files]),
+    )
+    inputs_file = ctx.actions.declare_file(name + ".inputs")
+    ctx.actions.write(
+        output = inputs_file,
+        content = "\n".join([f.short_path for f in input_files]),
+    )
+
+    # Persist rustc environment from canonical argument construction. This
+    # includes toolchain defaults and crate-level rustc_env values.
+    rustc_env_file = ctx.actions.declare_file(name + ".rustc_env")
+    ctx.actions.write(
+        output = rustc_env_file,
+        content = "\n".join(sorted([
+            "{}={}".format(key, value)
+            for key, value in rustc_env.items()
+        ])),
+    )
+
+    # Build-script and crate rustc env files are loaded at runtime by the
+    # runner to preserve rustc env parity with standard rules_rust actions.
+    rustc_env_files_list = ctx.actions.declare_file(name + ".rustc_env_files")
+    ctx.actions.write(
+        output = rustc_env_files_list,
+        content = "\n".join([f.short_path for f in build_env_files]),
+    )
+
+    compile_inputs_list = compile_inputs.to_list()
+    strip_prefixes = collect_root_prefixes(
+        compile_inputs_list + [toolchain.rustc, toolchain.cargo],
+    )
+    params_file = emit_rustc_params_file(
+        ctx,
+        name,
+        rustc_args.rustc_flags,
+        build_flags_files,
+        compile_inputs,
+        strip_prefixes,
+        args_writer,
+    )
+
+    return struct(
+        crate = crate,
+        mutation_test_crate = mutation_test_crate,
+        toolchain = toolchain,
+        params_file = params_file,
+        sources_file = sources_file,
+        inputs_file = inputs_file,
+        rustc_env_file = rustc_env_file,
+        rustc_env_files_list = rustc_env_files_list,
+        compile_inputs = compile_inputs,
+        compile_inputs_list = compile_inputs_list,
+        src_files = src_files,
+        input_files = input_files,
+    )
