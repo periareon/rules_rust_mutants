@@ -62,6 +62,22 @@ the output for `SURVIVED` needs updating.
   run automatically. List the `rust_test(crate = ...)` target that wraps them to
   keep them.
 
+  Targets that merely *wrap* a Rust test binary work too — rules_itest's
+  `service_test` is what this was built against. A wrapper is not a Rust rule
+  and cannot be rebuilt, so it is executed exactly as Bazel would, and finds the
+  rebuilt inner binary through the staged runfiles. Both of Bazel's runfiles
+  modes are handled: `RUNFILES_DIR`, `TEST_SRCDIR` and `RUNFILES_MANIFEST_FILE`
+  are always redirected together, since a runfiles library that consulted a
+  stale manifest — or a consumer that string-joined `$RUNFILES_DIR/...` — would
+  otherwise silently run the un-mutated binary and report a survivor.
+
+  Each run gets its own `TEST_TMPDIR`, `XML_OUTPUT_FILE`,
+  `TEST_UNDECLARED_OUTPUTS_DIR` and `TEST_PREMATURE_EXIT_FILE`, an explicitly
+  synthesized `TEST_TARGET`, and the target's own `RunEnvironmentInfo` merged
+  last. `TEST_SHARD_INDEX`/`TEST_TOTAL_SHARDS`/`TEST_SHARD_STATUS_FILE` are
+  cleared, so a `shard_count` on the mutation test cannot silently shard the
+  wrapped test as well.
+
 - **`fail_on`** selects which outcomes fail the Bazel target. The default is
   `["missed", "timeout"]`, which tolerates unviable mutants. Set
   `fail_on = ["missed", "timeout", "unviable"]` to keep something close to the

@@ -352,6 +352,12 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                   "Starlark cannot distinguish an unset `fail_on` from one set to its " +
                   "default, so when both are given `allow_survivors` wins.",
         ),
+        "build_timeout_secs": attr.int(
+            default = -1,
+            doc = "Seconds before a mutant's compile is killed. `-1` (the default) means " +
+                  "no build timeout, matching cargo-mutants: build times vary too much " +
+                  "between machines to scale safely from a single measurement.",
+        ),
         "crate": attr.label(
             mandatory = True,
             aspects = [mutation_plan_aspect],
@@ -395,28 +401,25 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                   "surviving mutants and on timeouts, and tolerates mutants that do not " +
                   "compile (`unviable`), since those say nothing about test quality.",
         ),
-        "build_timeout_secs": attr.int(
-            default = -1,
-            doc = "Seconds before a mutant's compile is killed. `-1` (the default) means " +
-                  "no build timeout, matching cargo-mutants: build times vary too much " +
-                  "between machines to scale safely from a single measurement.",
-        ),
-        "minimum_test_timeout_secs": attr.int(
-            default = 20,
-            doc = "Floor for the derived test timeout, in seconds. Without it, a fast test " +
-                  "suite would produce a timeout so short that every mutant flakes.",
-        ),
         "file": attr.string_list(
             doc = "Globs for source files to mutate; with none, every source is mutated. " +
                   "A glob containing `/` matches the whole workspace-relative path; one " +
                   "without matches a filename, or a directory and its contents, anywhere. " +
                   "Matched before `exclude`.",
         ),
+        "minimum_test_timeout_secs": attr.int(
+            default = 20,
+            doc = "Floor for the derived test timeout, in seconds. Without it, a fast test " +
+                  "suite would produce a timeout so short that every mutant flakes.",
+        ),
         "mutants_config": attr.label(
             allow_single_file = [".toml"],
             doc = "Optional cargo-mutants configuration file. " +
                   "It is forwarded as `cargo mutants --config <path>`. " +
                   "If all mutants are filtered out, the target succeeds and reports no mutants.",
+        ),
+        "rustc_flags": attr.string_list(
+            doc = "Additional flags passed through to rustc when compiling the baseline and mutant test binaries.",
         ),
         "skip_calls": attr.string_list(
             doc = "Function and method names whose calls should not be mutated. Forwarded " +
@@ -434,17 +437,6 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                   "(currently `with_capacity`). `auto` (the default) leaves the decision " +
                   "to cargo-mutants. A string rather than a bool because the flag is " +
                   "tri-state upstream and Starlark bools cannot express \"unset\".",
-        ),
-        "rustc_flags": attr.string_list(
-            doc = "Additional flags passed through to rustc when compiling the baseline and mutant test binaries.",
-        ),
-        "test_timeout_secs": attr.int(
-            default = -1,
-            doc = "Seconds before a mutant's tests are killed. `-1` (the default) derives " +
-                  "the timeout from the baseline: " +
-                  "`max(minimum_test_timeout_secs, ceil(baseline * timeout_multiplier))`. " +
-                  "The whole process group is killed, so a mutant that spawns children " +
-                  "cannot leak them.",
         ),
         "test_targets": attr.label_list(
             aspects = [mutation_plan_aspect],
@@ -470,6 +462,19 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                   "Named `test_targets` rather than `tests` to stay clear of the " +
                   "attribute name Bazel reserves on `test_suite`.",
         ),
+        "test_timeout_secs": attr.int(
+            default = -1,
+            doc = "Seconds before a mutant's tests are killed. `-1` (the default) derives " +
+                  "the timeout from the baseline: " +
+                  "`max(minimum_test_timeout_secs, ceil(baseline * timeout_multiplier))`. " +
+                  "The whole process group is killed, so a mutant that spawns children " +
+                  "cannot leak them.",
+        ),
+        "timeout_multiplier": attr.string(
+            default = "5.0",
+            doc = "Multiplier applied to the baseline test duration to derive the mutant " +
+                  "test timeout. A string because Starlark has no float attribute type.",
+        ),
         "use_libtest_harness": attr.bool(
             default = True,
             doc = "Whether the synthesized mutant test binary uses the libtest harness. " +
@@ -477,11 +482,6 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                   "matching `rust_test`'s attribute of the same name. Hardcoding `--test` " +
                   "for a crate that supplies its own `main` produces a binary with no " +
                   "entry point.",
-        ),
-        "timeout_multiplier": attr.string(
-            default = "5.0",
-            doc = "Multiplier applied to the baseline test duration to derive the mutant " +
-                  "test timeout. A string because Starlark has no float attribute type.",
         ),
         "_cargo_mutants": attr.label(
             default = Label("//private:cargo_mutants"),

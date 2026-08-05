@@ -1323,6 +1323,12 @@ fn rebuild_nodes(
                 .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
         }
 
+        // `-o` fully determines the artifact: `mutation_args_writer.rs` strips
+        // `--emit=`, and with no `--emit` rustc produces a single link output.
+        // rustc warns that it is ignoring `-Cextra-filename` because of `-o`,
+        // which is expected and harmless -- the name comes from `-o` and
+        // matches the original. `-Cmetadata`, which is what dependents' Strict
+        // Version Hashes actually check, is untouched.
         let mut argv = vec![exec.rustc.display().to_string()];
         argv.extend(params.iter().cloned());
         argv.push("-o".to_string());

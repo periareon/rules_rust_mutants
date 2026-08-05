@@ -69,3 +69,10 @@ use_repo(
 
 bazel_dep(name = "rules_rust_mdbook", version = "0.69.0", dev_dependency = True)
 bazel_dep(name = "stardoc", version = "0.8.0", dev_dependency = True)
+
+# Used only by `//test:service_test_*`, which exercises `test_targets` against a
+# real wrapped test binary. Testing against the actual `svcinit` rather than a
+# homegrown stand-in is the point: a stand-in would model our understanding of
+# the protocol, which is exactly the thing under test. It costs a Go SDK
+# download and rules_go/gazelle/bazel_lib on every CI platform.
+bazel_dep(name = "rules_itest", version = "0.0.56", dev_dependency = True)
