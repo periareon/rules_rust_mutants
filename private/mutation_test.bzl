@@ -153,6 +153,7 @@ def _rust_mutation_test_impl(ctx):
     args_content.add("--cargo", toolchain.cargo.short_path)
     args_content.add("--cargo-mutants", cargo_mutants_tool.short_path)
     args_content.add("--params", model.params_file.short_path)
+    args_content.add("--plan", plan_file.short_path)
     args_content.add("--crate-root", model.mutation_test_crate.root.short_path)
     args_content.add("--sources-file", model.sources_file.short_path)
     args_content.add("--inputs-file", model.inputs_file.short_path)
@@ -393,6 +394,11 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                   "\n\n" +
                   "A target listed here must transitively depend on `crate`, or nothing " +
                   "the mutation changes could reach the code under test." +
+                  "\n\n" +
+                  "**Not implemented yet.** The rebuild plan is generated and validated, " +
+                  "but the runner still only runs the crate's own inline tests, so " +
+                  "setting this currently fails the target rather than silently scoring " +
+                  "mutants the listed targets would have caught as `MISSED`." +
                   "\n\n" +
                   "Named `test_targets` rather than `tests` to stay clear of the " +
                   "attribute name Bazel reserves on `test_suite`.",

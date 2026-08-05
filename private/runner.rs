@@ -70,6 +70,7 @@ const FAIL_ON_KEYS: &[&str] = &[
 struct Args {
     rustc: PathBuf,
     params_file: PathBuf,
+    plan_file: Option<PathBuf>,
     crate_root: PathBuf,
     sources_file: Option<PathBuf>,
     sources: Vec<PathBuf>,
@@ -120,6 +121,7 @@ fn next_arg_value(raw: &[String], i: &mut usize, flag: &str) -> String {
 fn parse_args_from_vec(raw: &[String]) -> Args {
     let mut rustc = None;
     let mut params_file = None;
+    let mut plan_file = None;
     let mut crate_root = None;
     let mut sources_file = None;
     let mut sources = Vec::new();
@@ -149,6 +151,9 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
             }
             "--params" => {
                 params_file = Some(PathBuf::from(next_arg_value(raw, &mut i, "--params")));
+            }
+            "--plan" => {
+                plan_file = Some(PathBuf::from(next_arg_value(raw, &mut i, "--plan")));
             }
             "--crate-root" => {
                 crate_root = Some(PathBuf::from(next_arg_value(raw, &mut i, "--crate-root")));
@@ -291,6 +296,7 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
             eprintln!("--crate-root is required");
             std::process::exit(ExitCode::Usage as i32);
         }),
+        plan_file,
         sources_file,
         sources,
         inputs_file,
@@ -1198,6 +1204,40 @@ fn triggered_fail_on(lab: &LabOutcome, fail_on: &BTreeSet<String>) -> Vec<String
         .collect()
 }
 
+/// Refuse to run a plan whose `runs` this build cannot execute yet.
+///
+/// `test_targets` currently produces a plan but no execution: the runner still
+/// only compiles and runs the crate's own inline `#[cfg(test)]` tests. Running
+/// anyway would silently score every mutant that the listed targets *would*
+/// have caught as MISSED, which is worse than failing.
+fn check_plan_is_executable(plan_file: &Path) -> Result<(), String> {
+    let content = fs::read_to_string(plan_file)
+        .map_err(|e| format!("Failed to read plan {}: {}", plan_file.display(), e))?;
+    let plan: serde_json::Value = serde_json::from_str(&content)
+        .map_err(|e| format!("Failed to parse plan {}: {}", plan_file.display(), e))?;
+
+    let runs = plan
+        .get("runs")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if runs.is_empty() {
+        return Ok(());
+    }
+
+    let labels: Vec<&str> = runs
+        .iter()
+        .filter_map(|run| run.get("label").and_then(serde_json::Value::as_str))
+        .collect();
+    Err(format!(
+        "`test_targets` is not implemented yet: the rebuild plan for {} was generated, \
+but this runner still only runs the crate's own inline `#[cfg(test)]` tests. \
+Running anyway would report every mutant those targets would have caught as MISSED. \
+Remove `test_targets` for now.",
+        labels.join(", ")
+    ))
+}
+
 /// When Bazel will kill this test, less a margin.
 ///
 /// `TEST_TIMEOUT` is set by Bazel from the target's `timeout`/`size`. Being
@@ -1296,6 +1336,13 @@ fn run() -> i32 {
         }
     };
 
+    if let Some(plan_file) = &args.plan_file {
+        if let Err(e) = check_plan_is_executable(plan_file) {
+            eprintln!("{}", e);
+            return ExitCode::Software as i32;
+        }
+    }
+
     let output = bail!(Output::for_bazel_test(&preferred_temp_dir()));
     let deadline = bazel_deadline();
 
@@ -1391,6 +1438,7 @@ mod tests {
         Args {
             rustc: PathBuf::from("rustc"),
             params_file: PathBuf::from("params"),
+            plan_file: None,
             crate_root: PathBuf::from("src/lib.rs"),
             sources_file: None,
             sources: Vec::new(),
