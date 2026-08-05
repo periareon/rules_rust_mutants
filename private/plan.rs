@@ -36,6 +36,10 @@ pub struct Node {
     pub output_rlocation_path: String,
     /// Substituted for the crate-root placeholder in this node's params.
     pub crate_root_path: String,
+    /// This node's `CARGO_MANIFEST_DIR`, workspace-relative: the crate's
+    /// package directory, which is not in general the crate root's own
+    /// directory. Empty for a crate in the root package.
+    pub manifest_dir: String,
     pub direct_dep_keys: Vec<String>,
     pub params_path: String,
     pub inputs_path: String,
@@ -135,6 +139,7 @@ fn parse_node(value: &Value) -> Result<Node, String> {
         output_dir: string_field(value, "output_dir")?,
         output_rlocation_path: string_field(value, "output_rlocation_path")?,
         crate_root_path: string_field(value, "crate_root_path")?,
+        manifest_dir: string_field(value, "manifest_dir")?,
         direct_dep_keys: string_list_field(value, "direct_dep_keys")?,
         params_path: string_field(value, "params_path")?,
         inputs_path: string_field(value, "inputs_path")?,
@@ -264,6 +269,7 @@ mod tests {
               "output_dir": "{dir}",
               "output_rlocation_path": "_main/{dir}/lib{name}.rlib",
               "crate_root_path": "test/{name}.rs",
+              "manifest_dir": "test",
               "direct_dep_keys": [{deps}],
               "params_path": "test/{name}.rustc_params",
               "inputs_path": "test/{name}.inputs",

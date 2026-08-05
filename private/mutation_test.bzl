@@ -246,6 +246,7 @@ def _emit_plan(ctx, model):
                 output_dir = node.output_dir,
                 output_rlocation_path = node.output_rlocation_path,
                 crate_root_path = node.crate_root_path,
+                manifest_dir = node.manifest_dir,
                 direct_dep_keys = list(node.direct_dep_keys),
                 params_path = node.params_path,
                 inputs_path = node.inputs_path,
@@ -267,6 +268,7 @@ def _emit_plan(ctx, model):
 
 def _rust_mutation_test_impl(ctx):
     """Implementation of the rust_mutation_test rule."""
+    crate_plan = ctx.attr.crate[MutationCompilePlanInfo]
     model = compile_model(
         ctx = ctx,
         rule_attr = ctx.attr,
@@ -274,6 +276,9 @@ def _rust_mutation_test_impl(ctx):
         rule_files = ctx.files,
         crate_target = ctx.attr.crate,
         args_writer = ctx.executable._mutation_args_writer,
+        # The crate is compiled here under *its* configuration, not this rule's.
+        # Only the aspect can see those attributes.
+        crate_attrs = crate_plan.crate_attrs,
     )
     toolchain = model.toolchain
     _check_toolchain_can_run_what_it_builds(ctx, toolchain)
@@ -296,6 +301,12 @@ def _rust_mutation_test_impl(ctx):
     args_content.add("--params", model.params_file.short_path)
     args_content.add("--plan", plan_file.short_path)
     args_content.add("--crate-root", model.mutation_test_crate.root.short_path)
+
+    # Omitted when the crate sits in the root package, since the args file
+    # cannot carry an empty value: the runner then uses the staged root, which
+    # is what a root-package crate's manifest directory is.
+    if model.manifest_dir:
+        args_content.add("--manifest-dir", model.manifest_dir)
     args_content.add("--sources-file", model.sources_file.short_path)
     args_content.add("--inputs-file", model.inputs_file.short_path)
     args_content.add("--rustc-env-file", model.rustc_env_file.short_path)
@@ -480,7 +491,11 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
             aspects = [mutation_plan_aspect],
             doc = "The `rust_library` crate to mutation-test. " +
                   "The crate's inline `#[cfg(test)]` tests are compiled " +
-                  "and run against each mutation.",
+                  "and run against each mutation." +
+                  "\n\n" +
+                  "Mutants are compiled the way this target is: its `crate_features`, " +
+                  "its `rustc_flags` and its `data` are read from here, so none of them " +
+                  "have to be repeated on the mutation target.",
         ),
         "error_values": attr.string_list(
             doc = "Extra error values to return from functions returning `Result`, e.g. " +
@@ -591,7 +606,13 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                   "If all mutants are filtered out, the target succeeds and reports no mutants.",
         ),
         "rustc_flags": attr.string_list(
-            doc = "Additional flags passed through to rustc when compiling the baseline and mutant test binaries.",
+            doc = "Additional flags passed through to rustc when compiling the baseline and " +
+                  "mutant test binaries." +
+                  "\n\n" +
+                  "Additional, not replacing: the crate's own `crate_features` and " +
+                  "`rustc_flags` are taken from the target named by `crate` and applied " +
+                  "first, so nothing has to be repeated here. These come last and can " +
+                  "therefore still override them.",
         ),
         "sharding": attr.string(
             default = "slice",

@@ -12,6 +12,17 @@ Full attribute reference: [Rules](./rules.md).
 1. Read the crate's compile model from rules_rust's canonical wiring
    (`collect_inputs` + `construct_arguments`), so mutants compile with the same
    flags, features, `rustc_env` and lints as the real build.
+
+   The attributes that decide this belong to the target named by `crate`, not
+   to the `rust_mutation_test` target, so they are collected from it: its
+   `crate_features`, its `rustc_flags`, its `data`. Nothing has to be repeated
+   on the mutation target — `rustc_flags` there is *additional*, appended after
+   the crate's own.
+
+   `CARGO_MANIFEST_DIR` is likewise the crate's package directory, as it is in
+   the real build, so a macro that resolves a package-relative path through it
+   (`rust_embed`'s `#[folder = "src/pages/"]`, `include_str!(concat!(env!(...)))`)
+   finds the same files.
 2. Enumerate mutants with `cargo mutants --list --json --diff --Zmutate-file`.
 3. Run a baseline scenario with no mutation. If it fails, stop: nothing after it
    would mean anything.

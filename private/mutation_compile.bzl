@@ -53,6 +53,89 @@ _HASHED_CRATE_TYPES = [
 # runner.rs.
 CRATE_ROOT_PLACEHOLDER = "__MUTATION_CRATE_ROOT__"
 
+# rules_rust spells `CARGO_MANIFEST_DIR` as `${pwd}/<workspace_root>/<package>`,
+# with `${pwd}` expanded to the exec root by its process wrapper. See
+# `construct_arguments` in rustc.bzl.
+_PWD = "${pwd}"
+
+def manifest_dir(label, rustc_env):
+    """The workspace-relative directory rules_rust uses as `CARGO_MANIFEST_DIR`.
+
+    This is the crate's *package* directory, which is not in general the
+    directory holding its crate root: a crate rooted at `src/lib.rs` in package
+    `pkg` has `CARGO_MANIFEST_DIR` of `pkg`, not `pkg/src`. Macros that join a
+    package-relative path onto it -- `rust_embed`'s `#[folder = "src/pages/"]`
+    is the usual one -- resolve against the wrong directory otherwise, and the
+    baseline never compiles.
+
+    Taken from what `construct_arguments` itself emitted rather than recomputed
+    from `label`, because the two can disagree: `rust_test(crate = "//other:lib")`
+    inherits the *library's* `CARGO_MANIFEST_DIR` through `CrateInfo.rustc_env`,
+    which outranks the package the test rule lives in.
+
+    The label is the fallback for the case where the value is not in `${pwd}`
+    form -- either rules_rust stopped spelling it that way, or the crate set the
+    variable itself. A hand-set absolute path cannot be honoured regardless: the
+    mutant compiles against a copy of the sources, so the value has to name a
+    directory inside that copy to be of any use.
+
+    Args:
+        label (Label): The label owning the crate.
+        rustc_env (dict): The environment `construct_arguments` returned.
+
+    Returns:
+        str: The workspace-relative package directory, `""` at the root.
+    """
+    configured = rustc_env.get("CARGO_MANIFEST_DIR", "")
+    if configured == _PWD:
+        return ""
+    if configured.startswith(_PWD + "/"):
+        return configured[len(_PWD) + 1:]
+
+    components = "{}/{}".format(label.workspace_root, label.package).split("/")
+    return "/".join([c for c in components if c])
+
+def with_fields(base, overrides):
+    """A copy of the struct `base` with `overrides` applied.
+
+    `construct_arguments` reads a few crate-level attributes off the `attr` it
+    is handed -- `crate_features`, `rustc_flags`, `data` -- and reads everything
+    else, `RUSTC_ATTRS` included, off that same struct. Compiling a crate the
+    way its own rule would therefore means handing it the mutation rule's
+    attributes with those few replaced, not a struct holding only the
+    replacements.
+
+    Args:
+        base (struct): The struct to copy, e.g. `ctx.attr` or `ctx.files`.
+        overrides (dict): Fields to replace.
+
+    Returns:
+        struct: `base` with `overrides` applied.
+    """
+    fields = {name: getattr(base, name) for name in dir(base)}
+    fields.update(overrides)
+    return struct(**fields)
+
+def crate_rule_attrs(ctx):
+    """The attributes of a crate's own rule that feed argument construction.
+
+    Read from an aspect, where `ctx.rule.attr` is the visited rule's attributes.
+    `rust_mutation_test` cannot see them any other way: they belong to the
+    target named by `crate`, not to the mutation target.
+
+    Args:
+        ctx (ctx): The aspect context.
+
+    Returns:
+        struct: The forwarded attributes.
+    """
+    return struct(
+        crate_features = tuple(getattr(ctx.rule.attr, "crate_features", [])),
+        rustc_flags = tuple(getattr(ctx.rule.attr, "rustc_flags", [])),
+        data = tuple(getattr(ctx.rule.attr, "data", [])),
+        data_files = tuple(getattr(ctx.rule.files, "data", [])),
+    )
+
 def stripped_path(file):
     """The path a rustc argument mentioning `file` will have in the params file.
 
@@ -303,7 +386,8 @@ def compile_model(
         args_writer,
         name = None,
         label = None,
-        extra_rust_flags = None):
+        extra_rust_flags = None,
+        crate_attrs = None):
     """Build the full mutation compile model for one crate.
 
     Args:
@@ -318,6 +402,9 @@ def compile_model(
         label (Label): Owner label. Defaults to `ctx.label`.
         extra_rust_flags (list[str]): Extra flags prepended to the rustc
             invocation, before lint flags.
+        crate_attrs (struct): `crate_rule_attrs` for `crate_target`, collected
+            by the plan aspect. Without it the crate is compiled under the
+            mutation rule's attributes, which is a different configuration.
 
     Returns:
         struct: The generated files and the compile inputs needed at runtime.
@@ -329,6 +416,23 @@ def compile_model(
     crate = resolve_crate_info(crate_target)
     if not crate:
         fail("Target {} does not provide CrateInfo".format(crate_target.label))
+
+    # Compile as the crate's own rule would: its features decide which code
+    # exists at all, and its `rustc_flags` are part of how it is really built.
+    # The mutation rule's own `rustc_flags` stay additive, and go last so they
+    # can still override.
+    compile_attr = rule_attr
+    compile_files = rule_files
+    if crate_attrs:
+        compile_attr = with_fields(rule_attr, {
+            "crate_features": list(crate_attrs.crate_features),
+            "data": list(crate_attrs.data),
+            "rustc_flags": list(crate_attrs.rustc_flags) +
+                           list(getattr(rule_attr, "rustc_flags", [])),
+        })
+        compile_files = with_fields(rule_files, {
+            "data": list(crate_attrs.data_files),
+        })
 
     mutation_test_crate = build_mutation_test_crate(ctx, crate, toolchain, label)
     dep_info, build_info, linkstamps = collect_deps(
@@ -350,7 +454,7 @@ def compile_model(
     compile_inputs, out_dir, build_env_files, build_flags_files, linkstamp_outs, ambiguous_libs = collect_inputs(
         ctx = ctx,
         file = rule_file,
-        files = rule_files,
+        files = compile_files,
         linkstamps = linkstamps,
         toolchain = toolchain,
         cc_toolchain = cc_toolchain,
@@ -363,7 +467,7 @@ def compile_model(
 
     rustc_args, rustc_env = construct_arguments(
         ctx = ctx,
-        attr = rule_attr,
+        attr = compile_attr,
         file = rule_file,
         toolchain = toolchain,
         tool_path = toolchain.rustc.path,
@@ -436,6 +540,7 @@ def compile_model(
         crate = crate,
         mutation_test_crate = mutation_test_crate,
         toolchain = toolchain,
+        manifest_dir = manifest_dir(crate_target.label, rustc_env),
         params_file = params_file,
         sources_file = sources_file,
         inputs_file = inputs_file,
@@ -592,6 +697,7 @@ def node_compile_model(ctx, rule_attr, rule_file, rule_files, target, crate, arg
     )
 
     return struct(
+        manifest_dir = manifest_dir(target.label, rustc_env),
         params_file = params_file,
         inputs_file = inputs_file,
         rustc_env_file = rustc_env_file,

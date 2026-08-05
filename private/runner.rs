@@ -37,7 +37,7 @@ use plan::{Plan, Run};
 use process::{run_with_timeout, TimeoutOptions, Timeouts};
 use report::Output;
 use select::{DiffSelection, Shard, Sharding};
-use stage::{RunfilesSource, Stage};
+use stage::{staged_relative, RunfilesSource, Stage};
 
 /// Safety margin subtracted from Bazel's `TEST_TIMEOUT`.
 ///
@@ -81,6 +81,11 @@ struct Args {
     params_file: PathBuf,
     plan_file: Option<PathBuf>,
     crate_root: PathBuf,
+    /// The mutated crate's `CARGO_MANIFEST_DIR`, workspace-relative: its
+    /// package directory, which is not in general the crate root's directory.
+    /// Empty for a crate in the root package, which is also what an absent
+    /// `--manifest-dir` means -- the args file cannot carry an empty value.
+    manifest_dir: PathBuf,
     sources_file: Option<PathBuf>,
     sources: Vec<PathBuf>,
     inputs_file: Option<PathBuf>,
@@ -148,6 +153,7 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
     let mut params_file = None;
     let mut plan_file = None;
     let mut crate_root = None;
+    let mut manifest_dir = PathBuf::new();
     let mut sources_file = None;
     let mut sources = Vec::new();
     let mut inputs_file = None;
@@ -191,6 +197,9 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
             }
             "--crate-root" => {
                 crate_root = Some(PathBuf::from(next_arg_value(raw, &mut i, "--crate-root")));
+            }
+            "--manifest-dir" => {
+                manifest_dir = PathBuf::from(next_arg_value(raw, &mut i, "--manifest-dir"));
             }
             "--source" => {
                 sources.push(PathBuf::from(next_arg_value(raw, &mut i, "--source")));
@@ -391,6 +400,7 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
             eprintln!("--crate-root is required");
             std::process::exit(ExitCode::Usage as i32);
         }),
+        manifest_dir,
         plan_file,
         sources_file,
         sources,
@@ -1180,6 +1190,7 @@ fn run_scenario(
     params: &[String],
     rustc_env: &HashMap<String, String>,
     crate_root: &Path,
+    manifest_dir: &Path,
     input_files: &HashMap<PathBuf, Vec<u8>>,
     mutation: Option<(&Path, &str)>,
     base_env: &HashMap<OsString, OsString>,
@@ -1198,9 +1209,13 @@ fn run_scenario(
 
     let tmp_dir = create_unique_temp_dir()?;
 
-    // Write all compile-time inputs, substituting the targeted source when a mutation is active.
+    // Write all compile-time inputs, substituting the targeted source when a
+    // mutation is active. `staged_relative` keeps a file from an external
+    // repository -- whose runfiles path starts `../` -- from being written
+    // outside the temp directory, while leaving every source's position
+    // relative to every other one unchanged.
     for (input_path, content) in input_files {
-        let dest = tmp_dir.join(input_path);
+        let dest = tmp_dir.join(staged_relative(input_path));
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("Failed to create dir: {}", e))?;
         }
@@ -1217,11 +1232,12 @@ fn run_scenario(
     let result = (|| {
         let mut phases = Vec::new();
         let output_path = tmp_dir.join("test_binary");
-        let mutated_root = tmp_dir.join(crate_root);
-        let manifest_dir = crate_root
-            .parent()
-            .map(|p| tmp_dir.join(p))
-            .unwrap_or_else(|| tmp_dir.clone());
+        let mutated_root = tmp_dir.join(staged_relative(crate_root));
+        // The crate's *package* directory inside the temp tree. Deriving it
+        // from the crate root's parent instead would resolve
+        // `CARGO_MANIFEST_DIR`-relative includes one level too deep for the
+        // conventional `src/lib.rs` layout.
+        let staged_manifest_dir = tmp_dir.join(staged_relative(manifest_dir));
         let compile_params = render_compile_params(params, &mutated_root);
 
         let mut compile_argv = vec![rustc.display().to_string()];
@@ -1235,7 +1251,10 @@ fn run_scenario(
             .arg("-o")
             .arg(&output_path)
             .envs(rustc_env)
-            .env("CARGO_MANIFEST_DIR", manifest_dir);
+            // Last, deliberately: `rustc_env` carries the configured
+            // `CARGO_MANIFEST_DIR`, which points into the real execroot rather
+            // than into this scenario's copy of the sources.
+            .env("CARGO_MANIFEST_DIR", &staged_manifest_dir);
 
         let build_offset = log_len(log_path);
         let build_start = Instant::now();
@@ -1640,10 +1659,7 @@ fn rebuild_nodes(
             .arg("-o")
             .arg(&output)
             .envs(&exec.node_envs[index])
-            .env(
-                "CARGO_MANIFEST_DIR",
-                stage.manifest_dir(&node.crate_root_path),
-            );
+            .env("CARGO_MANIFEST_DIR", stage.manifest_dir(&node.manifest_dir));
 
         let offset = log_len(log_path);
         let start = Instant::now();
@@ -2388,6 +2404,7 @@ fn run() -> i32 {
                     &params,
                     &rustc_env,
                     &args.crate_root,
+                    &args.manifest_dir,
                     &input_files,
                     mutation,
                     run_options.env(worker)?,
@@ -2537,6 +2554,7 @@ mod tests {
             params_file: PathBuf::from("params"),
             plan_file: None,
             crate_root: PathBuf::from("src/lib.rs"),
+            manifest_dir: PathBuf::new(),
             sources_file: None,
             sources: Vec::new(),
             inputs_file: None,

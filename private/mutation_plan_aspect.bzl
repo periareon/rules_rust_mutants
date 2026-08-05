@@ -30,6 +30,7 @@ load("@rules_rust//rust/private:common.bzl", "rust_common")
 load("@rules_rust//rust/private:rust.bzl", "RUSTC_ATTRS")
 load(
     ":mutation_compile.bzl",
+    "crate_rule_attrs",
     "node_compile_model",
     "rlocation_path",
     "stripped_path",
@@ -38,6 +39,10 @@ load(
 MutationCompilePlanInfo = provider(
     doc = "The compile nodes reachable from a target, in dependency order.",
     fields = {
+        "crate_attrs": "struct: this target's own rule attributes that feed " +
+                       "rustc argument construction. `rust_mutation_test` has " +
+                       "no other way to see them, since they belong to the " +
+                       "target named by `crate` rather than to itself.",
         "inputs": "depset[File]: files the runner needs to rebuild these nodes.",
         "node": "struct: this target's node, or None if it is not a Rust crate.",
         "nodes": "depset[struct]: all reachable nodes, postorder (deps first).",
@@ -119,6 +124,7 @@ def _mutation_plan_aspect_impl(target, ctx):
         # A non-Rust node, e.g. a test wrapper. Pass the walk through it rather
         # than stopping: the inner test binary is on the other side.
         return [MutationCompilePlanInfo(
+            crate_attrs = crate_rule_attrs(ctx),
             node = None,
             nodes = depset(transitive = transitive_nodes, order = "postorder"),
             inputs = depset(transitive = transitive_inputs),
@@ -154,6 +160,9 @@ def _mutation_plan_aspect_impl(target, ctx):
         # placeholder, so each node compiles from its own staged sources rather
         # than from the mutated crate's.
         crate_root_path = crate_info.root.short_path,
+        # The node's `CARGO_MANIFEST_DIR`, workspace-relative. Its package
+        # directory, which the crate root's own directory is not.
+        manifest_dir = node_model.manifest_dir,
         # Sources, so a node that *recompiles* the mutated crate rather than
         # linking it can be recognised. See `compute_rebuild_set`.
         src_paths = tuple([src.short_path for src in crate_info.srcs.to_list()]),
@@ -170,6 +179,7 @@ def _mutation_plan_aspect_impl(target, ctx):
     # `postorder` puts dependencies before dependents, which is exactly the
     # order the runner must recompile in — no topological sort needed.
     return [MutationCompilePlanInfo(
+        crate_attrs = crate_rule_attrs(ctx),
         node = node,
         nodes = depset([node], transitive = transitive_nodes, order = "postorder"),
         inputs = depset(

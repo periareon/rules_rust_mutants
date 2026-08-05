@@ -213,6 +213,39 @@ the output for `SURVIVED` needs updating.
 
 ### Fixed
 
+- **The crate under test was compiled under the mutation target's attributes
+  rather than its own.** `construct_arguments` reads `crate_features`,
+  `rustc_flags` and `data` off the `attr` struct it is handed, and
+  `rust_mutation_test` handed it its own — which has no `crate_features` at all.
+  A crate that gates code behind a feature therefore had that code compiled out
+  of the baseline, typically ending the campaign with `feature X is required`
+  or a wall of unresolved imports; a crate with its own `rustc_flags` lost them
+  entirely.
+
+  These now come from the target named by `crate`, collected by the plan aspect
+  — the only thing that can see them, since they belong to that target and not
+  to the mutation target. The rule's own `rustc_flags` remain *additive* and are
+  appended last, so they still override.
+
+- **`CARGO_MANIFEST_DIR` pointed at the crate root's own directory.** It is the
+  crate's *package* directory: a crate rooted at `src/lib.rs` in package `pkg`
+  has a manifest directory of `pkg`, not `pkg/src`. Every macro that joins a
+  package-relative path onto it — `rust_embed`'s `#[folder = "src/pages/"]` is
+  the common one — searched one level too deep and failed the baseline with
+  `folder '.../src/src/pages/' does not exist`.
+
+  The real manifest directory is now taken from what rules_rust' own argument
+  construction emitted, carried through the generated plan, and mapped into the
+  staged tree. Taken rather than recomputed, because the two can differ:
+  `rust_test(crate = "//other:lib")` inherits the library's manifest directory,
+  not the package the test rule lives in.
+
+- Compile inputs from an **external repository** were written outside the
+  per-mutant scratch directory. A runfiles path such as `../repo/pkg/x.rs`
+  joined onto the temp directory escapes it; those paths are now remapped under
+  `external/` exactly as the staged tree already did, keeping every source's
+  position relative to every other one.
+
 - A `rust_test` node rebuilt as part of a `test_targets` plan was compiled
   without `--test` (or `--cfg test`), because those flags come from the rule's
   own `rust_flags` rather than from anything `construct_arguments` derives. The

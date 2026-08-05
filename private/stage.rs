@@ -494,13 +494,16 @@ does not cover the crate being mutated",
         self.src.join(staged_relative(Path::new(crate_root_path)))
     }
 
-    /// `CARGO_MANIFEST_DIR` for a node: the staged directory of its crate root.
-    pub fn manifest_dir(&self, crate_root_path: &str) -> PathBuf {
-        let staged = staged_relative(Path::new(crate_root_path));
-        match staged.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => self.src.join(parent),
-            _ => self.src.clone(),
-        }
+    /// `CARGO_MANIFEST_DIR` for a node, inside the staged source tree.
+    ///
+    /// `manifest_dir` is the crate's package directory as the plan recorded it,
+    /// *not* the directory holding its crate root: a crate rooted at
+    /// `pkg/src/lib.rs` has a manifest directory of `pkg`. Guessing it from the
+    /// crate root would send `include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
+    /// "/src/pages/index.html"))` -- and every macro shaped like it -- looking
+    /// under `pkg/src/src/pages/`.
+    pub fn manifest_dir(&self, manifest_dir: &str) -> PathBuf {
+        self.src.join(staged_relative(Path::new(manifest_dir)))
     }
 
     /// Rewrite one node's rustc params to compile against the staged tree.
@@ -722,12 +725,19 @@ mod tests {
     }
 
     #[test]
-    fn manifest_dir_is_the_staged_directory_of_the_crate_root() {
+    fn manifest_dir_is_the_staged_package_directory() {
         let stage = stage_with(&[], &[]);
+        // The crate root under this package is `test/manifest_dir/lib.rs`; the
+        // manifest directory is the package, one level above the crate root's
+        // own directory rather than equal to it.
+        assert_eq!(stage.manifest_dir("test"), PathBuf::from("/stage/src/test"));
+        // A crate in the root package.
+        assert_eq!(stage.manifest_dir(""), PathBuf::from("/stage/src"));
+        // An external repository lands under `external/`, the same remapping
+        // its sources get.
         assert_eq!(
-            stage.manifest_dir("test/chain/leaf.rs"),
-            PathBuf::from("/stage/src/test/chain")
+            stage.manifest_dir("external/some_repo+/pkg"),
+            PathBuf::from("/stage/src/external/some_repo+/pkg")
         );
-        assert_eq!(stage.manifest_dir("lib.rs"), PathBuf::from("/stage/src"));
     }
 }

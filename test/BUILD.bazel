@@ -517,6 +517,134 @@ rust_mutation_test(
     crate = ":runtime_data_example",
 )
 
+# The crate's own `crate_features` become `--cfg feature="..."` on the real
+# compile. Dropping them changes which code exists, so the fixture refuses to
+# compile without them rather than silently mutating a different crate.
+rust_library(
+    name = "crate_features_example",
+    srcs = ["crate_features/lib.rs"],
+    crate_features = ["enabled"],
+    edition = "2021",
+    lint_config = ":mutation_fixture_lints",
+)
+
+rust_mutation_test(
+    name = "crate_features_example_mutation_test",
+    size = "small",
+    crate = ":crate_features_example",
+)
+
+# The same crate through `test_targets`, which rebuilds it via the aspect rather
+# than through the rule's own compile model.
+rust_test(
+    name = "crate_features_test",
+    size = "small",
+    crate = ":crate_features_example",
+    crate_features = ["enabled"],
+    lint_config = ":mutation_fixture_lints",
+    tags = ["manual"],
+)
+
+rust_mutation_test(
+    name = "crate_features_test_targets_mutation_test",
+    size = "small",
+    crate = ":crate_features_example",
+    tags = ["manual"],
+    test_targets = [":crate_features_test"],
+)
+
+# `CARGO_MANIFEST_DIR` is the crate's *package* directory. The crate root here
+# is `manifest_dir/lib.rs`, so a runner that used the crate root's own directory
+# would resolve the include one level too deep.
+rust_library(
+    name = "manifest_dir_lib",
+    srcs = ["manifest_dir/lib.rs"],
+    compile_data = ["manifest_dir/data/message.txt"],
+    edition = "2021",
+    lint_config = ":mutation_fixture_lints",
+)
+
+rust_mutation_test(
+    name = "manifest_dir_example_mutation_test",
+    size = "small",
+    crate = ":manifest_dir_lib",
+)
+
+rust_test(
+    name = "manifest_dir_test",
+    size = "small",
+    srcs = ["manifest_dir/top_test.rs"],
+    edition = "2021",
+    lint_config = ":mutation_fixture_lints",
+    tags = ["manual"],
+    deps = [":manifest_dir_lib"],
+)
+
+rust_mutation_test(
+    name = "manifest_dir_test_targets_mutation_test",
+    size = "small",
+    crate = ":manifest_dir_lib",
+    tags = ["manual"],
+    test_targets = [":manifest_dir_test"],
+)
+
+# The same thing one package over, wrapped by a `rust_test` that lives here.
+# rules_rust gives such a test the *library's* manifest directory, so the
+# directory cannot be recovered from the label this rule was pointed at.
+rust_test(
+    name = "manifest_dir_pkg_test",
+    size = "small",
+    crate = "//test/manifest_dir_pkg",
+    lint_config = ":mutation_fixture_lints",
+    tags = ["manual"],
+)
+
+rust_mutation_test(
+    name = "manifest_dir_cross_package_mutation_test",
+    size = "small",
+    crate = ":manifest_dir_pkg_test",
+)
+
+# `CARGO_PKG_NAME`, `CARGO_PKG_VERSION` and `CARGO_BIN_EXE_*` all come from the
+# crate's own rule attributes, not from the mutation target's.
+rust_binary(
+    name = "cargo_env_helper",
+    srcs = ["cargo_env/helper.rs"],
+    edition = "2021",
+    lint_config = ":mutation_fixture_lints",
+)
+
+rust_library(
+    name = "cargo_env_example",
+    srcs = ["cargo_env/lib.rs"],
+    data = [":cargo_env_helper"],
+    edition = "2021",
+    lint_config = ":mutation_fixture_lints",
+    version = "4.5.6",
+)
+
+rust_mutation_test(
+    name = "cargo_env_example_mutation_test",
+    size = "small",
+    crate = ":cargo_env_example",
+)
+
+# The rule's own `rustc_flags` are additive; the crate's must survive.
+rust_library(
+    name = "crate_rustc_flags_example",
+    srcs = ["crate_rustc_flags/lib.rs"],
+    edition = "2021",
+    lint_config = ":mutation_fixture_lints",
+    rustc_flags = ["--cfg=mutation_crate_flag"],
+)
+
+rust_mutation_test(
+    name = "crate_rustc_flags_example_mutation_test",
+    size = "small",
+    crate = ":crate_rustc_flags_example",
+    rustc_flags = ["--cfg=mutation_rule_flag"],
+)
+
 rust_proc_macro(
     name = "proc_macro_cfg_macro",
     srcs = ["proc_macro_cfg_macro/lib.rs"],
@@ -644,6 +772,16 @@ sh_test(
         ":crate_test_target_mutation_test",
         ":data_target_mutation_test",
         ":survivor_allow_survivors_example_mutation_test",
+    ],
+)
+
+sh_test(
+    name = "crate_compile_parity_test",
+    size = "medium",
+    srcs = ["crate_compile_parity_test.sh"],
+    data = [
+        ":crate_features_test_targets_mutation_test",
+        ":manifest_dir_test_targets_mutation_test",
     ],
 )
 

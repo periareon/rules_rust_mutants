@@ -1,0 +1,1 @@
+hello from a package of its own
