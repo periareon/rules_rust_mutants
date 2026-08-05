@@ -39,6 +39,15 @@ load(
     "find_toolchain",
 )
 
+# Crate types for which rules_rust computes an output hash and therefore emits
+# `-Cmetadata`/`-Cextra-filename`. See `_rust_library_common` in rust.bzl.
+_HASHED_CRATE_TYPES = [
+    "rlib",
+    "lib",
+    "dylib",
+    "proc-macro",
+]
+
 # The runner replaces this token in the params file with the crate-root path
 # inside the per-mutant temp directory. Must match `CRATE_ROOT_PLACEHOLDER` in
 # runner.rs.
@@ -393,4 +402,147 @@ def compile_model(
         compile_inputs_list = compile_inputs_list,
         src_files = src_files,
         input_files = input_files,
+    )
+
+def node_compile_model(ctx, rule_attr, rule_file, rule_files, target, crate, args_writer):
+    """Reconstruct the rustc invocation for one dependency node.
+
+    Unlike `compile_model`, this rebuilds the crate *as itself* — an rlib stays
+    an rlib — because these nodes sit between the mutated crate and the test
+    binary and have to keep their original shape.
+
+    `-Cmetadata`/`-Cextra-filename` must come out identical to the original
+    build, since dependents name the artifact by its hashed filename. Those are
+    derived from `output_hash`, which rules_rust computes as
+    `determine_output_hash(crate_root, label)` and deliberately leaves unset for
+    `cdylib`/`staticlib`. We recompute it the same way and then assert the
+    resulting basename matches the real artifact, so a naming drift in
+    rules_rust surfaces here as an analysis error rather than as a mutant that
+    mysteriously fails to link.
+
+    Args:
+        ctx (ctx): The aspect context.
+        rule_attr (struct): `ctx.rule.attr`.
+        rule_file (struct): `ctx.rule.file`.
+        rule_files (struct): `ctx.rule.files`.
+        target (Target): The node's target.
+        crate (CrateInfo): The node's own crate info.
+        args_writer (FilesToRunProvider): The params writer executable.
+
+    Returns:
+        struct: The generated params file and its compile inputs.
+    """
+    toolchain = find_toolchain(ctx)
+    name = "{}.mutation_node".format(target.label.name)
+
+    dep_info, build_info, linkstamps = collect_deps(
+        deps = crate.deps.to_list(),
+        proc_macro_deps = crate.proc_macro_deps.to_list(),
+        aliases = crate.aliases,
+    )
+    cc_toolchain, feature_configuration = find_cc_toolchain(ctx)
+
+    lint_rust_flags, lint_files = lint_flags_and_files(target)
+
+    compile_inputs, out_dir, build_env_files, build_flags_files, linkstamp_outs, ambiguous_libs = collect_inputs(
+        ctx = ctx,
+        file = rule_file,
+        files = rule_files,
+        linkstamps = linkstamps,
+        toolchain = toolchain,
+        cc_toolchain = cc_toolchain,
+        feature_configuration = feature_configuration,
+        crate_info = crate,
+        dep_info = dep_info,
+        build_info = build_info,
+        lint_files = lint_files,
+    )
+
+    # rules_rust computes an output hash only for intermediate library
+    # artifacts. "Final" artifacts -- `rust_binary`, `rust_test`,
+    # `cdylib`, `staticlib` -- get `None`, because their names are either
+    # embedded in consumers or user-facing. Passing a hash where upstream
+    # passes none would add `-Cmetadata`/`-Cextra-filename` and rename the
+    # artifact out from under its dependents.
+    output_hash = None
+    if crate.type in _HASHED_CRATE_TYPES:
+        output_hash = determine_output_hash(crate.root, target.label)
+        if output_hash not in crate.output.basename:
+            fail(
+                ("Recomputed output hash {} for {} does not appear in its artifact " +
+                 "name {}. rules_rust's naming scheme has changed; the mutation " +
+                 "rebuild would produce an artifact dependents cannot find.").format(
+                    output_hash,
+                    target.label,
+                    crate.output.basename,
+                ),
+            )
+
+    rustc_args, rustc_env = construct_arguments(
+        ctx = ctx,
+        attr = rule_attr,
+        file = rule_file,
+        toolchain = toolchain,
+        tool_path = toolchain.rustc.path,
+        cc_toolchain = cc_toolchain,
+        feature_configuration = feature_configuration,
+        crate_info = crate,
+        dep_info = dep_info,
+        linkstamp_outs = linkstamp_outs,
+        ambiguous_libs = ambiguous_libs,
+        output_hash = output_hash,
+        rust_flags = lint_rust_flags,
+        out_dir = out_dir,
+        build_env_files = build_env_files,
+        build_flags_files = build_flags_files,
+        emit = ["link"],
+        skip_expanding_rustc_env = True,
+    )
+
+    all_src_files = crate.srcs.to_list()
+    if crate.root not in all_src_files:
+        all_src_files.append(crate.root)
+    input_files = dedupe_files(all_src_files + crate.compile_data.to_list())
+
+    inputs_file = ctx.actions.declare_file(name + ".inputs")
+    ctx.actions.write(
+        output = inputs_file,
+        content = "\n".join([f.short_path for f in input_files]),
+    )
+
+    rustc_env_file = ctx.actions.declare_file(name + ".rustc_env")
+    ctx.actions.write(
+        output = rustc_env_file,
+        content = "\n".join(sorted([
+            "{}={}".format(key, value)
+            for key, value in rustc_env.items()
+        ])),
+    )
+
+    rustc_env_files_list = ctx.actions.declare_file(name + ".rustc_env_files")
+    ctx.actions.write(
+        output = rustc_env_files_list,
+        content = "\n".join([f.short_path for f in build_env_files]),
+    )
+
+    compile_inputs_list = compile_inputs.to_list()
+    strip_prefixes = collect_root_prefixes(
+        compile_inputs_list + [toolchain.rustc, toolchain.cargo],
+    )
+    params_file = emit_rustc_params_file(
+        ctx,
+        name,
+        rustc_args.rustc_flags,
+        build_flags_files,
+        compile_inputs,
+        strip_prefixes,
+        args_writer,
+    )
+
+    return struct(
+        params_file = params_file,
+        inputs_file = inputs_file,
+        rustc_env_file = rustc_env_file,
+        rustc_env_files_list = rustc_env_files_list,
+        compile_inputs = compile_inputs,
     )

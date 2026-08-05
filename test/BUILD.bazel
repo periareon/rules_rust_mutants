@@ -1,4 +1,4 @@
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_lint_config", "rust_proc_macro")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_lint_config", "rust_proc_macro", "rust_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//:defs.bzl", "rust_mutation_test")
 
@@ -58,6 +58,22 @@ rust_mutation_test(
     size = "small",
     allow_survivors = True,
     crate = ":survivor_example",
+)
+
+# `crate` pointing at a `rust_test` rather than a `rust_library`. rust_test
+# provides CrateInfo (only staticlib/cdylib provide TestCrateInfo), so this
+# resolves through the same path.
+rust_test(
+    name = "survivor_rust_test",
+    crate = ":survivor_example",
+    lint_config = ":mutation_fixture_lints",
+)
+
+rust_mutation_test(
+    name = "survivor_allow_survivors_rust_test_mutation_test",
+    size = "small",
+    allow_survivors = True,
+    crate = ":survivor_rust_test",
 )
 
 rust_library(
@@ -131,6 +147,41 @@ rust_library(
     srcs = ["fallible/lib.rs"],
     edition = "2021",
     lint_config = ":mutation_fixture_lints",
+)
+
+# leaf <- mid <- top_test. `top_test` does not depend on `leaf` directly, so
+# the plan must include `mid` in the rebuild set: rustc's Strict Version Hash
+# rejects a stale intermediate with "found possibly newer version of crate".
+rust_library(
+    name = "chain_leaf",
+    srcs = ["chain/leaf.rs"],
+    edition = "2021",
+    lint_config = ":mutation_fixture_lints",
+)
+
+rust_library(
+    name = "chain_mid",
+    srcs = ["chain/mid.rs"],
+    edition = "2021",
+    lint_config = ":mutation_fixture_lints",
+    deps = [":chain_leaf"],
+)
+
+rust_test(
+    name = "chain_top_test",
+    srcs = ["chain/top_test.rs"],
+    edition = "2021",
+    lint_config = ":mutation_fixture_lints",
+    deps = [":chain_mid"],
+)
+
+rust_mutation_test(
+    name = "chain_plan_mutation_test",
+    size = "small",
+    crate = ":chain_leaf",
+    fail_on = [],
+    tags = ["manual"],
+    test_targets = [":chain_top_test"],
 )
 
 rust_library(
@@ -284,6 +335,20 @@ rust_mutation_test(
     size = "small",
     crate = ":failing_baseline_example",
     tags = ["manual"],
+)
+
+sh_test(
+    name = "rust_test_wrapped_crate_support_test",
+    size = "small",
+    srcs = ["rust_test_wrapped_crate_support_test.sh"],
+    data = [":survivor_allow_survivors_rust_test_mutation_test"],
+)
+
+sh_test(
+    name = "mutation_plan_invariant_test",
+    size = "small",
+    srcs = ["mutation_plan_invariant_test.sh"],
+    data = [":chain_plan_mutation_test"],
 )
 
 sh_test(

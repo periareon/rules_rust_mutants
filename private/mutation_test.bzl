@@ -14,6 +14,13 @@ load(
     ":mutation_compile.bzl",
     "compile_model",
     "dedupe_files",
+    "stripped_path",
+)
+load(
+    ":mutation_plan_aspect.bzl",
+    "MutationCompilePlanInfo",
+    "compute_rebuild_set",
+    "mutation_plan_aspect",
 )
 
 # Mutation outcomes accepted by the `fail_on` attribute. These match
@@ -33,6 +40,91 @@ def _rlocationpath(file, workspace_name):
         return file.short_path[len("../"):]
     return "{}/{}".format(workspace_name, file.short_path)
 
+
+def _plan_nodes(ctx):
+    """All compile nodes reachable from `crate` and `test_targets`, postorder."""
+    transitive = []
+    for target in [ctx.attr.crate] + ctx.attr.test_targets:
+        if MutationCompilePlanInfo in target:
+            transitive.append(target[MutationCompilePlanInfo].nodes)
+    return depset(transitive = transitive, order = "postorder").to_list()
+
+def _emit_plan(ctx, model):
+    """Serialize the rebuild plan the runner will follow.
+
+    The runner does not consume this yet; it is emitted now so the plan
+    invariant can be tested on its own, before anything depends on it.
+    """
+    nodes = _plan_nodes(ctx)
+
+    # Identity is the configured output path, so a proc-macro appearing in both
+    # the exec and target configurations stays two distinct nodes. This must be
+    # the same expression `_node_key` uses in the aspect.
+    mutated_key = model.crate.output.path
+    by_key = {}
+    for node in nodes:
+        by_key[node.key] = node
+
+    # Two files sharing a short_path come from different configurations, and
+    # ctx.runfiles would silently keep only one of them, compiling the wrong
+    # artifact. Surface it here instead.
+    seen_short_paths = {}
+    for node in nodes:
+        if node.output_path in seen_short_paths and seen_short_paths[node.output_path] != node.key:
+            fail(
+                ("Mutation plan for {} contains two different artifacts with the same " +
+                 "runfiles path {}: {} and {}. This usually means the same crate is " +
+                 "reachable in two configurations.").format(
+                    ctx.label,
+                    node.output_path,
+                    seen_short_paths[node.output_path],
+                    node.key,
+                ),
+            )
+        seen_short_paths[node.output_path] = node.key
+
+    rebuild_order = compute_rebuild_set(nodes, mutated_key) if mutated_key in by_key else []
+
+    # Each directory holding a replaced artifact needs an overlay: a complete
+    # symlink mirror of the original with the rebuilt artifacts substituted in.
+    # `-Ldependency=<dir>` is then pointed at the overlay rather than having the
+    # overlay prepended, because two copies of the same crate on the search
+    # path make rustc fail with "multiple candidate rlibs found".
+    overlay_dirs = {}
+    for node in rebuild_order:
+        overlay_dirs[node.output_dir] = True
+
+    plan = struct(
+        mutated_key = mutated_key,
+        rebuild_order = [
+            struct(
+                key = node.key,
+                label = node.label,
+                crate_name = node.crate_name,
+                crate_type = node.crate_type,
+                is_test = node.is_test,
+                output_path = node.output_path,
+                output_basename = node.output_basename,
+                output_dir = node.output_dir,
+                direct_dep_keys = list(node.direct_dep_keys),
+                params_path = node.params_path,
+                inputs_path = node.inputs_path,
+                rustc_env_path = node.rustc_env_path,
+                rustc_env_files_path = node.rustc_env_files_path,
+            )
+            for node in rebuild_order
+        ],
+        overlay_dirs = sorted(overlay_dirs.keys()),
+        runs = [
+            struct(label = str(target.label))
+            for target in ctx.attr.test_targets
+        ],
+    )
+
+    plan_file = ctx.actions.declare_file(ctx.label.name + ".plan.json")
+    ctx.actions.write(plan_file, json.encode_indent(plan, indent = "  "))
+    return plan_file
+
 def _rust_mutation_test_impl(ctx):
     """Implementation of the rust_mutation_test rule."""
     model = compile_model(
@@ -44,6 +136,8 @@ def _rust_mutation_test_impl(ctx):
         args_writer = ctx.executable._mutation_args_writer,
     )
     toolchain = model.toolchain
+
+    plan_file = _emit_plan(ctx, model)
 
     # Write the runner args to a param file instead of generating a shell script.
     cargo_mutants_tool = ctx.executable._cargo_mutants
@@ -105,6 +199,7 @@ def _rust_mutation_test_impl(ctx):
     runfiles_files = dedupe_files(
         [
             args_file,
+            plan_file,
             model.params_file,
             model.sources_file,
             model.inputs_file,
@@ -117,7 +212,15 @@ def _rust_mutation_test_impl(ctx):
         ([ctx.file.mutants_config] if ctx.file.mutants_config else []),
     )
 
-    runfiles = ctx.runfiles(files = runfiles_files)
+    plan_inputs = [
+        target[MutationCompilePlanInfo].inputs
+        for target in [ctx.attr.crate] + ctx.attr.test_targets
+        if MutationCompilePlanInfo in target
+    ]
+    runfiles = ctx.runfiles(
+        files = runfiles_files,
+        transitive_files = depset(transitive = plan_inputs),
+    )
     runfiles = runfiles.merge(ctx.attr._mutation_runner[DefaultInfo].default_runfiles)
     runfiles = runfiles.merge(ctx.attr._cargo_mutants[DefaultInfo].default_runfiles)
     crate_default_info = ctx.attr.crate[DefaultInfo]
@@ -189,6 +292,7 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
         ),
         "crate": attr.label(
             mandatory = True,
+            aspects = [mutation_plan_aspect],
             doc = "The `rust_library` crate to mutation-test. " +
                   "The crate's inline `#[cfg(test)]` tests are compiled " +
                   "and run against each mutation.",
@@ -279,6 +383,19 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                   "`max(minimum_test_timeout_secs, ceil(baseline * timeout_multiplier))`. " +
                   "The whole process group is killed, so a mutant that spawns children " +
                   "cannot leak them.",
+        ),
+        "test_targets": attr.label_list(
+            aspects = [mutation_plan_aspect],
+            cfg = "target",
+            doc = "Test targets to run against each mutant, instead of only the crate's " +
+                  "own inline `#[cfg(test)]` tests. Any Bazel test target is accepted, " +
+                  "including ones that merely wrap a Rust test binary. " +
+                  "\n\n" +
+                  "A target listed here must transitively depend on `crate`, or nothing " +
+                  "the mutation changes could reach the code under test." +
+                  "\n\n" +
+                  "Named `test_targets` rather than `tests` to stay clear of the " +
+                  "attribute name Bazel reserves on `test_suite`.",
         ),
         "use_libtest_harness": attr.bool(
             default = True,
