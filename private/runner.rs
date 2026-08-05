@@ -8,8 +8,10 @@
 mod glob;
 mod mutants_json;
 mod outcome;
+mod plan;
 mod process;
 mod report;
+mod stage;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
@@ -25,10 +27,13 @@ use mutants_json::{
     unlocated_name, verify_mutation_confined,
 };
 use outcome::{
-    ExitCode, LabOutcome, Mutant, Phase, PhaseResult, Scenario, ScenarioOutcome, SummaryOutcome,
+    Exit, ExitCode, LabOutcome, Mutant, Phase, PhaseResult, Scenario, ScenarioOutcome,
+    SummaryOutcome,
 };
+use plan::{Plan, Run};
 use process::{run_with_timeout, TimeoutOptions, Timeouts};
 use report::Output;
+use stage::{RunfilesSource, Stage};
 
 /// Safety margin subtracted from Bazel's `TEST_TIMEOUT`.
 ///
@@ -468,10 +473,6 @@ fn parse_env_entry(
 }
 
 fn load_rustc_env(args: &Args) -> Result<HashMap<String, String>, String> {
-    let cwd = std::env::current_dir()
-        .map_err(|e| format!("Failed to read current directory for env expansion: {}", e))?;
-    let mut env = HashMap::new();
-
     let mut env_files = Vec::new();
     if let Some(path) = &args.rustc_env_file {
         env_files.push(path.clone());
@@ -479,9 +480,16 @@ fn load_rustc_env(args: &Args) -> Result<HashMap<String, String>, String> {
     if let Some(list_file) = &args.rustc_env_files_list {
         env_files.extend(read_path_list_file(list_file)?);
     }
+    load_env_files(&env_files)
+}
+
+fn load_env_files(env_files: &[PathBuf]) -> Result<HashMap<String, String>, String> {
+    let cwd = std::env::current_dir()
+        .map_err(|e| format!("Failed to read current directory for env expansion: {}", e))?;
+    let mut env = HashMap::new();
 
     for env_file in env_files {
-        let content = fs::read_to_string(&env_file).map_err(|e| {
+        let content = fs::read_to_string(env_file).map_err(|e| {
             format!(
                 "Failed to read rustc env file {}: {}",
                 env_file.display(),
@@ -489,7 +497,7 @@ fn load_rustc_env(args: &Args) -> Result<HashMap<String, String>, String> {
             )
         })?;
         for (line_num, line) in content.lines().enumerate() {
-            if let Some((key, value)) = parse_env_entry(line, &env_file, line_num + 1, &cwd)? {
+            if let Some((key, value)) = parse_env_entry(line, env_file, line_num + 1, &cwd)? {
                 env.insert(key, value);
             }
         }
@@ -574,6 +582,19 @@ fn create_unique_temp_dir() -> Result<PathBuf, String> {
     }
 
     Err("Failed to allocate unique temp dir after 1000 attempts".to_string())
+}
+
+/// Removes a directory when it goes out of scope.
+///
+/// The campaign stage lives for the whole run and has several exit paths, one
+/// per way the campaign can end. A guard removes it on all of them without
+/// repeating the cleanup at each `return`.
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 fn subprocess_base_env() -> Result<HashMap<OsString, OsString>, String> {
@@ -842,23 +863,30 @@ fn collect_mutants(
 }
 
 fn describe_baseline_failure(baseline: &ScenarioOutcome) -> String {
-    if let Some(build) = baseline.phase_result(Phase::Build) {
-        if !build.is_success() {
-            return format!(
-                "Baseline compile failed ({}):\n{}",
-                build.process_status, build.output
-            );
-        }
-    }
-    if let Some(test) = baseline.phase_result(Phase::Test) {
-        if !test.is_success() {
-            return format!(
-                "Baseline tests failed ({}):\n{}",
-                test.process_status, test.output
-            );
-        }
+    // The first *failing* phase, not the first phase of each kind: a multi-node
+    // plan has one build phase per crate and one test phase per target, and it
+    // is the one that failed that explains the campaign.
+    if let Some(failed) = baseline.phase_results.iter().find(|pr| !pr.is_success()) {
+        let what = match failed.phase {
+            Phase::Build => "Baseline compile failed",
+            Phase::Test => "Baseline tests failed",
+        };
+        return format!("{} ({}):\n{}", what, failed.process_status, failed.output);
     }
     format!("Baseline did not succeed: {:?}", baseline.summary())
+}
+
+/// How long the baseline spent in a phase, across every run of it.
+///
+/// A multi-node plan runs several test targets per scenario; scaling the mutant
+/// timeout from only the first of them would time out the rest.
+fn total_phase_duration(outcome: &ScenarioOutcome, phase: Phase) -> Option<Duration> {
+    outcome
+        .phase_results
+        .iter()
+        .filter(|pr| pr.phase == phase)
+        .map(|pr| pr.duration)
+        .reduce(|total, duration| total + duration)
 }
 
 /// Everything the campaign produced, including mutants it never got to.
@@ -898,7 +926,7 @@ where
     // Mutant timeouts are scaled from how long the baseline tests took, so
     // this can only be computed once the baseline has run.
     let mutant_timeouts = Timeouts::from_baseline(
-        baseline.phase_result(Phase::Test).map(|pr| pr.duration),
+        total_phase_duration(&baseline, Phase::Test),
         timeout_options,
     );
     let reserve = scenario_reserve(&baseline);
@@ -1063,6 +1091,383 @@ fn run_scenario(
     result
 }
 
+/// Everything a multi-node scenario needs, resolved once for the campaign.
+///
+/// The staged paths, the params and the per-node environments are all the same
+/// for every mutant; only the contents of one source file and of the rebuilt
+/// artifacts change. Resolving them once keeps the per-mutant loop to what
+/// genuinely varies.
+struct PlanExecution<'a> {
+    rustc: &'a Path,
+    plan: &'a Plan,
+    stage: Stage,
+    /// Per node, in `rebuild_order`, with `${pwd}` already expanded.
+    node_params: Vec<Vec<String>>,
+    /// Per node, in `rebuild_order`.
+    node_envs: Vec<HashMap<String, String>>,
+}
+
+impl<'a> PlanExecution<'a> {
+    fn prepare(rustc: &'a Path, plan: &'a Plan, stage_root: &Path) -> Result<Self, String> {
+        let cwd = std::env::current_dir()
+            .map_err(|e| format!("Failed to read current directory: {}", e))?;
+        let workspace = test_workspace(&cwd);
+        let runfiles_source = runfiles_source(&cwd)?;
+        let stage = Stage::create(stage_root, plan, &cwd, &runfiles_source, &workspace)?;
+
+        let mut node_params = Vec::with_capacity(plan.rebuild_order.len());
+        let mut node_envs = Vec::with_capacity(plan.rebuild_order.len());
+        for node in &plan.rebuild_order {
+            node_params.push(
+                load_rustc_params(&cwd.join(&node.params_path)).map_err(|e| {
+                    format!("Failed to load rustc params for {}: {}", node.label, e)
+                })?,
+            );
+
+            let mut env_files = vec![cwd.join(&node.rustc_env_path)];
+            env_files.extend(read_path_list_file(&cwd.join(&node.rustc_env_files_path))?);
+            node_envs.push(
+                load_env_files(&env_files)
+                    .map_err(|e| format!("Failed to load rustc env for {}: {}", node.label, e))?,
+            );
+        }
+
+        Ok(PlanExecution {
+            rustc,
+            plan,
+            stage,
+            node_params,
+            node_envs,
+        })
+    }
+}
+
+/// The workspace name Bazel would put in `TEST_WORKSPACE`.
+///
+/// The runner executes from `<runfiles>/<workspace>`, so the directory name is
+/// a sound fallback when the variable is absent (running the binary directly).
+fn test_workspace(cwd: &Path) -> String {
+    if let Ok(workspace) = std::env::var("TEST_WORKSPACE") {
+        if !workspace.is_empty() {
+            return workspace;
+        }
+    }
+    cwd.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "_main".to_string())
+}
+
+/// Which form the real runfiles take.
+///
+/// A directory is preferred whenever one exists, because that is what Bazel
+/// materializes under `bazel test` and what a consumer that string-joins
+/// `$RUNFILES_DIR/...` will read. Manifest mode is the fallback for
+/// `RUNFILES_MANIFEST_ONLY=1`, where no tree exists to mirror.
+fn runfiles_source(cwd: &Path) -> Result<RunfilesSource, String> {
+    for key in ["RUNFILES_DIR", "TEST_SRCDIR"] {
+        if let Some(value) = std::env::var_os(key) {
+            let path = PathBuf::from(value);
+            if path.is_dir() {
+                return Ok(RunfilesSource::Directory(path));
+            }
+        }
+    }
+    if let Some(value) = std::env::var_os("RUNFILES_MANIFEST_FILE") {
+        let path = PathBuf::from(value);
+        if path.is_file() {
+            return Ok(RunfilesSource::Manifest(path));
+        }
+    }
+    if let Some(parent) = cwd.parent() {
+        if parent.is_dir() {
+            return Ok(RunfilesSource::Directory(parent.to_path_buf()));
+        }
+    }
+    Err(
+        "Could not locate the runfiles tree: none of RUNFILES_DIR, TEST_SRCDIR or \
+RUNFILES_MANIFEST_FILE names something that exists"
+            .to_string(),
+    )
+}
+
+/// Environment variables Bazel scopes to a single test invocation.
+///
+/// The outer values point at this target's own scratch space; letting N mutant
+/// runs inherit them would have every run clobber the same XML report and
+/// undeclared-outputs directory.
+const PER_TEST_ENV_VARS: &[&str] = &[
+    "TEST_TMPDIR",
+    "XML_OUTPUT_FILE",
+    "TEST_UNDECLARED_OUTPUTS_DIR",
+    "TEST_PREMATURE_EXIT_FILE",
+];
+
+/// Sharding variables, which must not reach the inner test.
+///
+/// An outer `shard_count` would otherwise silently shard the wrapped test as
+/// well, so each mutant would run a fraction of the test cases and mutants the
+/// other shards would have caught would be reported MISSED.
+const SHARDING_ENV_VARS: &[&str] = &[
+    "TEST_SHARD_INDEX",
+    "TEST_TOTAL_SHARDS",
+    "TEST_SHARD_STATUS_FILE",
+];
+
+/// The environment for one execution of one `test_targets` entry.
+fn test_target_env(
+    run: &Run,
+    stage: &Stage,
+    base_env: &HashMap<OsString, OsString>,
+    workspace: &str,
+    run_dir: &Path,
+) -> Result<HashMap<OsString, OsString>, String> {
+    let mut env = base_env.clone();
+
+    // Both views of the runfiles must agree. rules_rust's runfiles library
+    // checks `RUNFILES_MANIFEST_FILE` first and it wins outright, so leaving
+    // the outer manifest set while redirecting the directory would resolve
+    // every lookup back to the un-mutated tree.
+    env.insert(
+        OsString::from("RUNFILES_DIR"),
+        stage.runfiles.root.clone().into_os_string(),
+    );
+    env.insert(
+        OsString::from("TEST_SRCDIR"),
+        stage.runfiles.root.clone().into_os_string(),
+    );
+    env.insert(OsString::from("TEST_WORKSPACE"), OsString::from(workspace));
+    match &stage.runfiles.manifest {
+        Some(manifest) => {
+            env.insert(
+                OsString::from("RUNFILES_MANIFEST_FILE"),
+                manifest.clone().into_os_string(),
+            );
+            env.insert(
+                OsString::from("RUNFILES_MANIFEST_ONLY"),
+                OsString::from("1"),
+            );
+        }
+        None => {
+            env.remove(OsString::from("RUNFILES_MANIFEST_FILE").as_os_str());
+            env.remove(OsString::from("RUNFILES_MANIFEST_ONLY").as_os_str());
+        }
+    }
+
+    for key in PER_TEST_ENV_VARS {
+        env.remove(OsString::from(*key).as_os_str());
+    }
+    for key in SHARDING_ENV_VARS {
+        env.remove(OsString::from(*key).as_os_str());
+    }
+
+    let undeclared_outputs = run_dir.join("test.outputs");
+    for dir in [run_dir, &undeclared_outputs] {
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("Failed to create {}: {}", dir.display(), e))?;
+    }
+    for key in ["TEST_TMPDIR", "HOME", "TMPDIR", "TMP", "TEMP"] {
+        env.insert(OsString::from(key), run_dir.to_path_buf().into_os_string());
+    }
+    env.insert(
+        OsString::from("XML_OUTPUT_FILE"),
+        run_dir.join("test.xml").into_os_string(),
+    );
+    env.insert(
+        OsString::from("TEST_UNDECLARED_OUTPUTS_DIR"),
+        undeclared_outputs.into_os_string(),
+    );
+    env.insert(
+        OsString::from("TEST_PREMATURE_EXIT_FILE"),
+        run_dir.join("test.premature_exit").into_os_string(),
+    );
+
+    // Mandatory. rules_itest's `svcinit` no-ops and exits 0 when `TEST_TARGET`
+    // is empty, which looks exactly like a passing test, so every mutant would
+    // be reported MISSED. It is set here rather than added to
+    // `PASSTHROUGH_ENV_VARS`, which is the hermeticity boundary.
+    env.insert(
+        OsString::from("TEST_TARGET"),
+        OsString::from(&run.test_target),
+    );
+
+    // The target declared these as inherited, so they are a deliberate
+    // exception to this runner's hermetic environment.
+    for name in &run.inherited_env {
+        if let Some(value) = std::env::var_os(name) {
+            env.insert(OsString::from(name), value);
+        }
+    }
+    for (key, value) in &run.env {
+        env.insert(OsString::from(key), OsString::from(value));
+    }
+
+    Ok(env)
+}
+
+/// Recompile every node in the plan, in order, against the staged sources.
+fn rebuild_nodes(
+    exec: &PlanExecution<'_>,
+    base_env: &HashMap<OsString, OsString>,
+    timeouts: Timeouts,
+    log_path: &Path,
+    phases: &mut Vec<PhaseResult>,
+) -> Result<bool, String> {
+    for (index, node) in exec.plan.rebuild_order.iter().enumerate() {
+        let crate_root = exec.stage.crate_root(&node.crate_root_path);
+        let params = exec
+            .stage
+            .rewrite_params(&exec.node_params[index], &crate_root);
+        let output = exec.stage.artifact(&node.output_path);
+        if let Some(parent) = output.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
+        }
+
+        let mut argv = vec![exec.rustc.display().to_string()];
+        argv.extend(params.iter().cloned());
+        argv.push("-o".to_string());
+        argv.push(output.display().to_string());
+
+        let mut command = Command::new(exec.rustc);
+        configure_command_env(&mut command, base_env)
+            .args(&params)
+            .arg("-o")
+            .arg(&output)
+            .envs(&exec.node_envs[index])
+            .env(
+                "CARGO_MANIFEST_DIR",
+                exec.stage.manifest_dir(&node.crate_root_path),
+            );
+
+        let offset = log_len(log_path);
+        let start = Instant::now();
+        let exit = run_with_timeout(&mut command, timeouts.build, log_path)?;
+        phases.push(PhaseResult {
+            phase: Phase::Build,
+            duration: start.elapsed(),
+            process_status: exit,
+            argv,
+            output: read_log_from(log_path, offset),
+        });
+
+        if !exit.is_success() {
+            return Ok(false);
+        }
+
+        // The artifact was removed before this loop, so its absence now means
+        // rustc wrote somewhere else. That is a naming drift in the rebuild
+        // plan, and it has to surface as an infrastructure error: silently
+        // continuing would test the *original* artifact and call the mutant
+        // MISSED.
+        if !output.exists() {
+            return Err(format!(
+                "Rebuilding {} reported success but produced no artifact at {}. The plan's \
+recorded output path no longer matches what rustc emits.",
+                node.label,
+                output.display()
+            ));
+        }
+    }
+    Ok(true)
+}
+
+/// Run each `test_targets` entry against the staged runfiles.
+///
+/// Stops at the first failure: a later run that passes would make the scenario
+/// look successful, and a mutant that one test catches is caught.
+fn run_test_targets(
+    exec: &PlanExecution<'_>,
+    base_env: &HashMap<OsString, OsString>,
+    workspace: &str,
+    scenario_dir: &Path,
+    timeouts: Timeouts,
+    log_path: &Path,
+    phases: &mut Vec<PhaseResult>,
+) -> Result<(), String> {
+    for (index, run) in exec.plan.runs.iter().enumerate() {
+        let executable = exec
+            .stage
+            .runfiles
+            .root
+            .join(&run.executable_rlocation_path);
+        if !executable.exists() {
+            return Err(format!(
+                "{} is not present in the staged runfiles at {}",
+                run.label,
+                executable.display()
+            ));
+        }
+
+        let run_dir = scenario_dir.join(format!("run{}", index));
+        let env = test_target_env(run, &exec.stage, base_env, workspace, &run_dir)?;
+
+        let mut command = Command::new(&executable);
+        command.env_clear();
+        for (key, value) in &env {
+            command.env(key, value);
+        }
+        command.current_dir(&exec.stage.runfiles.workspace_dir);
+
+        let offset = log_len(log_path);
+        let start = Instant::now();
+        let exit = run_with_timeout(&mut command, timeouts.test, log_path)?;
+        phases.push(PhaseResult {
+            phase: Phase::Test,
+            duration: start.elapsed(),
+            process_status: exit,
+            argv: vec![executable.display().to_string()],
+            output: read_log_from(log_path, offset),
+        });
+
+        if exit != Exit::Success {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// One scenario of a multi-node campaign: rebuild the graph, run the tests.
+#[allow(clippy::too_many_arguments)]
+fn run_plan_scenario(
+    exec: &PlanExecution<'_>,
+    sources: &HashMap<PathBuf, String>,
+    mutation: Option<(&Path, &str)>,
+    base_env: &HashMap<OsString, OsString>,
+    workspace: &str,
+    timeouts: Timeouts,
+    log_path: &Path,
+) -> Result<Vec<PhaseResult>, String> {
+    // Every mutable part of the stage is reset here rather than trusted to be
+    // clean, so one scenario cannot leak into the next.
+    for (source_path, content) in sources {
+        exec.stage.write_source(source_path, content)?;
+    }
+    if let Some((source_path, mutated)) = mutation {
+        exec.stage.write_source(source_path, mutated)?;
+    }
+    exec.stage.clear_artifacts()?;
+
+    let scenario_dir = exec.stage.root.join("scenario");
+    let _ = fs::remove_dir_all(&scenario_dir);
+    fs::create_dir_all(&scenario_dir)
+        .map_err(|e| format!("Failed to create {}: {}", scenario_dir.display(), e))?;
+
+    let mut phases = Vec::new();
+    if !rebuild_nodes(exec, base_env, timeouts, log_path, &mut phases)? {
+        return Ok(phases);
+    }
+    run_test_targets(
+        exec,
+        base_env,
+        workspace,
+        &scenario_dir,
+        timeouts,
+        log_path,
+        &mut phases,
+    )?;
+    Ok(phases)
+}
+
 fn ensure_external_symlink() {
     #[cfg(unix)]
     {
@@ -1204,40 +1609,6 @@ fn triggered_fail_on(lab: &LabOutcome, fail_on: &BTreeSet<String>) -> Vec<String
         .collect()
 }
 
-/// Refuse to run a plan whose `runs` this build cannot execute yet.
-///
-/// `test_targets` currently produces a plan but no execution: the runner still
-/// only compiles and runs the crate's own inline `#[cfg(test)]` tests. Running
-/// anyway would silently score every mutant that the listed targets *would*
-/// have caught as MISSED, which is worse than failing.
-fn check_plan_is_executable(plan_file: &Path) -> Result<(), String> {
-    let content = fs::read_to_string(plan_file)
-        .map_err(|e| format!("Failed to read plan {}: {}", plan_file.display(), e))?;
-    let plan: serde_json::Value = serde_json::from_str(&content)
-        .map_err(|e| format!("Failed to parse plan {}: {}", plan_file.display(), e))?;
-
-    let runs = plan
-        .get("runs")
-        .and_then(serde_json::Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    if runs.is_empty() {
-        return Ok(());
-    }
-
-    let labels: Vec<&str> = runs
-        .iter()
-        .filter_map(|run| run.get("label").and_then(serde_json::Value::as_str))
-        .collect();
-    Err(format!(
-        "`test_targets` is not implemented yet: the rebuild plan for {} was generated, \
-but this runner still only runs the crate's own inline `#[cfg(test)]` tests. \
-Running anyway would report every mutant those targets would have caught as MISSED. \
-Remove `test_targets` for now.",
-        labels.join(", ")
-    ))
-}
-
 /// When Bazel will kill this test, less a margin.
 ///
 /// `TEST_TIMEOUT` is set by Bazel from the target's `timeout`/`size`. Being
@@ -1336,11 +1707,36 @@ fn run() -> i32 {
         }
     };
 
-    if let Some(plan_file) = &args.plan_file {
-        if let Err(e) = check_plan_is_executable(plan_file) {
-            eprintln!("{}", e);
-            return ExitCode::Software as i32;
-        }
+    let plan = match &args.plan_file {
+        Some(plan_file) => bail!(Plan::load(plan_file)),
+        None => Plan::default(),
+    };
+
+    // The stage only exists for multi-node plans; the single-crate path
+    // allocates a temp directory per scenario instead.
+    let stage_root = if plan.is_multi_node() {
+        Some(TempDirGuard(bail!(create_unique_temp_dir())))
+    } else {
+        None
+    };
+    let execution = match &stage_root {
+        Some(guard) => Some(bail!(PlanExecution::prepare(&args.rustc, &plan, &guard.0))),
+        None => None,
+    };
+    let workspace = test_workspace(&cwd.clone().unwrap_or_default());
+
+    if let Some(execution) = &execution {
+        println!(
+            "Rebuilding {} crate(s) per mutant and running: {}",
+            execution.plan.rebuild_order.len(),
+            execution
+                .plan
+                .runs
+                .iter()
+                .map(|run| run.test_target.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
 
     let output = bail!(Output::for_bazel_test(&preferred_temp_dir()));
@@ -1356,17 +1752,30 @@ fn run() -> i32 {
                 Some(mutant) => mutant.name.as_str(),
                 None => "baseline",
             };
-            run_scenario(
-                &args.rustc,
-                &params,
-                &rustc_env,
-                &args.crate_root,
-                &input_files,
-                mutation.map(|m| (m.source_path.as_path(), m.mutated_source.as_str())),
-                &subprocess_env,
-                timeouts,
-                &output.scenario_log(index, label),
-            )
+            let log_path = output.scenario_log(index, label);
+            let mutation = mutation.map(|m| (m.source_path.as_path(), m.mutated_source.as_str()));
+            match &execution {
+                Some(execution) => run_plan_scenario(
+                    execution,
+                    &sources,
+                    mutation,
+                    &subprocess_env,
+                    &workspace,
+                    timeouts,
+                    &log_path,
+                ),
+                None => run_scenario(
+                    &args.rustc,
+                    &params,
+                    &rustc_env,
+                    &args.crate_root,
+                    &input_files,
+                    mutation,
+                    &subprocess_env,
+                    timeouts,
+                    &log_path,
+                ),
+            }
         },
     ) {
         Ok(campaign) => campaign,

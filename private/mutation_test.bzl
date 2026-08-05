@@ -14,6 +14,7 @@ load(
     ":mutation_compile.bzl",
     "compile_model",
     "dedupe_files",
+    "rlocation_path",
     "stripped_path",
 )
 load(
@@ -35,12 +36,6 @@ _FAIL_ON_VALUES = [
     "success",
 ]
 
-def _rlocationpath(file, workspace_name):
-    if file.short_path.startswith("../"):
-        return file.short_path[len("../"):]
-    return "{}/{}".format(workspace_name, file.short_path)
-
-
 def _plan_nodes(ctx):
     """All compile nodes reachable from `crate` and `test_targets`, postorder."""
     transitive = []
@@ -49,11 +44,60 @@ def _plan_nodes(ctx):
             transitive.append(target[MutationCompilePlanInfo].nodes)
     return depset(transitive = transitive, order = "postorder").to_list()
 
-def _emit_plan(ctx, model):
-    """Serialize the rebuild plan the runner will follow.
+def _test_target_label(target):
+    """The label spelling Bazel would put in `TEST_TARGET`.
 
-    The runner does not consume this yet; it is emitted now so the plan
-    invariant can be tested on its own, before anything depends on it.
+    `str(label)` yields the canonical `@@//pkg:name` in the main repository;
+    Bazel's own `TEST_TARGET` is `//pkg:name`. rules_itest's `svcinit` only
+    checks that the variable is non-empty, but a wrapper that parses it would
+    be confused by the extra sigil.
+
+    Args:
+        target (Target): A `test_targets` entry.
+
+    Returns:
+        str: The label as `TEST_TARGET` should spell it.
+    """
+    label = str(target.label)
+    if label.startswith("@@//"):
+        return label[len("@@"):]
+    return label
+
+def _run_entry(ctx, target):
+    """One `test_targets` entry, with everything needed to execute it."""
+    executable = target[DefaultInfo].files_to_run.executable
+    if not executable:
+        fail("`test_targets` entry {} on {} has no executable.".format(
+            target.label,
+            ctx.label,
+        ))
+
+    environment = {}
+    inherited_environment = []
+    if RunEnvironmentInfo in target:
+        run_env = target[RunEnvironmentInfo]
+        environment = dict(run_env.environment)
+        inherited_environment = list(run_env.inherited_environment)
+
+    return struct(
+        label = str(target.label),
+        test_target = _test_target_label(target),
+        # Cwd-relative, matching every other path in the plan, so the runner
+        # can tell whether this executable is itself one of the rebuilt nodes.
+        executable_path = stripped_path(executable),
+        # Where the staged runfiles tree holds it, which is what actually gets
+        # executed: the tree is where rebuilt artifacts are substituted in.
+        executable_rlocation_path = rlocation_path(executable, ctx.workspace_name),
+        env = environment,
+        inherited_env = inherited_environment,
+    )
+
+def _emit_plan(ctx, model):
+    """Serialize the rebuild plan the runner follows.
+
+    Every node it names is recompiled per mutant, in the order given, and every
+    `runs` entry is then executed against a runfiles tree with the rebuilt
+    artifacts substituted in.
     """
     nodes = _plan_nodes(ctx)
 
@@ -83,7 +127,10 @@ def _emit_plan(ctx, model):
             )
         seen_short_paths[node.output_path] = node.key
 
-    rebuild_order = compute_rebuild_set(nodes, mutated_key) if mutated_key in by_key else []
+    mutated_srcs = {src.short_path: True for src in model.crate.srcs.to_list()}
+    rebuild_order = (
+        compute_rebuild_set(nodes, mutated_key, mutated_srcs) if mutated_key in by_key else []
+    )
 
     # Each directory holding a replaced artifact needs an overlay: a complete
     # symlink mirror of the original with the rebuilt artifacts substituted in.
@@ -106,6 +153,8 @@ def _emit_plan(ctx, model):
                 output_path = node.output_path,
                 output_basename = node.output_basename,
                 output_dir = node.output_dir,
+                output_rlocation_path = node.output_rlocation_path,
+                crate_root_path = node.crate_root_path,
                 direct_dep_keys = list(node.direct_dep_keys),
                 params_path = node.params_path,
                 inputs_path = node.inputs_path,
@@ -116,7 +165,7 @@ def _emit_plan(ctx, model):
         ],
         overlay_dirs = sorted(overlay_dirs.keys()),
         runs = [
-            struct(label = str(target.label))
+            _run_entry(ctx, target)
             for target in ctx.attr.test_targets
         ],
     )
@@ -230,13 +279,25 @@ def _rust_mutation_test_impl(ctx):
     if crate_default_info.data_runfiles:
         runfiles = runfiles.merge(crate_default_info.data_runfiles)
 
+    # The staged runfiles tree the listed targets execute against is a mirror
+    # of *this* target's runfiles, so everything they need at runtime -- their
+    # `data`, their shared libraries, the wrapper's own helpers -- has to be
+    # reachable from here or it will be missing from the mirror.
+    for target in ctx.attr.test_targets:
+        default_info = target[DefaultInfo]
+        executable = default_info.files_to_run.executable
+        if executable:
+            runfiles = runfiles.merge(ctx.runfiles(files = [executable]))
+        if default_info.default_runfiles:
+            runfiles = runfiles.merge(default_info.default_runfiles)
+
     return [
         DefaultInfo(
             executable = runner,
             runfiles = runfiles,
         ),
         RunEnvironmentInfo(environment = {
-            "RUST_MUTATION_TEST_ARGS_FILE": _rlocationpath(args_file, ctx.workspace_name),
+            "RUST_MUTATION_TEST_ARGS_FILE": rlocation_path(args_file, ctx.workspace_name),
         }),
     ]
 
@@ -388,17 +449,23 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
         "test_targets": attr.label_list(
             aspects = [mutation_plan_aspect],
             cfg = "target",
-            doc = "Test targets to run against each mutant, instead of only the crate's " +
-                  "own inline `#[cfg(test)]` tests. Any Bazel test target is accepted, " +
-                  "including ones that merely wrap a Rust test binary. " +
+            doc = "Test targets to run against each mutant. Any Bazel test target is " +
+                  "accepted, including ones that merely wrap a Rust test binary." +
                   "\n\n" +
-                  "A target listed here must transitively depend on `crate`, or nothing " +
-                  "the mutation changes could reach the code under test." +
+                  "With this set, the crate's own inline `#[cfg(test)]` tests are no " +
+                  "longer compiled into a synthesized test binary; *only* the listed " +
+                  "targets run. To keep running the inline tests as well, list the " +
+                  "`rust_test(crate = ...)` target that wraps them." +
                   "\n\n" +
-                  "**Not implemented yet.** The rebuild plan is generated and validated, " +
-                  "but the runner still only runs the crate's own inline tests, so " +
-                  "setting this currently fails the target rather than silently scoring " +
-                  "mutants the listed targets would have caught as `MISSED`." +
+                  "For each mutant, every crate between the mutated one and each listed " +
+                  "target is recompiled -- rustc's Strict Version Hash rejects a stale " +
+                  "intermediate -- and the targets then run against a runfiles tree with " +
+                  "the rebuilt artifacts substituted in." +
+                  "\n\n" +
+                  "A target listed here must transitively depend on `crate`, or recompile " +
+                  "its sources itself as `rust_test(crate = ...)` does. Otherwise nothing " +
+                  "the mutation changes can reach the code under test and every mutant is " +
+                  "reported `MISSED`." +
                   "\n\n" +
                   "Named `test_targets` rather than `tests` to stay clear of the " +
                   "attribute name Bazel reserves on `test_suite`.",

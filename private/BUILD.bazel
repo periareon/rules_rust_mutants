@@ -11,9 +11,11 @@ RUNNER_SRCS = [
     "glob.rs",
     "mutants_json.rs",
     "outcome.rs",
+    "plan.rs",
     "process.rs",
     "report.rs",
     "runner.rs",
+    "stage.rs",
 ]
 
 RUNNER_DEPS = [

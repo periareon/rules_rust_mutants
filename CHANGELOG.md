@@ -42,6 +42,26 @@ the output for `SURVIVED` needs updating.
 
 ### Added
 
+- **`test_targets`** runs arbitrary Bazel test targets against each mutant,
+  instead of the synthesized test binary built from the crate's own inline
+  `#[cfg(test)]` tests. Integration tests in a separate `rust_test`, and
+  anything wrapping a test binary, were previously out of reach entirely.
+
+  For each mutant the runner recompiles every crate between the mutated one and
+  each listed target — the reverse-transitive closure, which is the *minimum
+  correct* set, since rustc's Strict Version Hash rejects a stale intermediate
+  with `found possibly newer version of crate` — and then runs the targets
+  against a runfiles tree with the rebuilt artifacts substituted in.
+
+  `rust_test(crate = ":lib")` is covered too, even though it has no dependency
+  edge on the library: that shape recompiles the library's own sources with
+  `--test` rather than linking its rlib, so the rebuild set keys on shared
+  sources as well as on dependency edges.
+
+  With `test_targets` set, the crate's inline tests are no longer compiled and
+  run automatically. List the `rust_test(crate = ...)` target that wraps them to
+  keep them.
+
 - **`fail_on`** selects which outcomes fail the Bazel target. The default is
   `["missed", "timeout"]`, which tolerates unviable mutants. Set
   `fail_on = ["missed", "timeout", "unviable"]` to keep something close to the
@@ -103,6 +123,11 @@ the output for `SURVIVED` needs updating.
 
 ### Fixed
 
+- A `rust_test` node rebuilt as part of a `test_targets` plan was compiled
+  without `--test` (or `--cfg test`), because those flags come from the rule's
+  own `rust_flags` rather than from anything `construct_arguments` derives. The
+  resulting binary had no libtest harness, so it exited 0 having run nothing and
+  every mutant would have been reported `MISSED`.
 - The runner's argument file was written in Bazel's default "shell" param-file
   format, which quotes values containing shell metacharacters. An `exclude_re`
   such as `replace \+ with` therefore reached the runner wrapped in literal

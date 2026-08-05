@@ -82,6 +82,24 @@ def stripped_path(file):
         return file.path[len(root) + 1:]
     return file.path
 
+def rlocation_path(file, workspace_name):
+    """The runfiles-library lookup path for `file`.
+
+    This is the key the staged runfiles tree is built around: the runner
+    substitutes a rebuilt artifact by writing a symlink at this path, which is
+    exactly where `runfiles.Rlocation` and `$RUNFILES_DIR/<path>` both look.
+
+    Args:
+        file (File): The file to compute a lookup path for.
+        workspace_name (str): `ctx.workspace_name`.
+
+    Returns:
+        str: The rlocation path, e.g. `_main/pkg/libfoo.rlib`.
+    """
+    if file.short_path.startswith("../"):
+        return file.short_path[len("../"):]
+    return "{}/{}".format(workspace_name, file.short_path)
+
 def collect_root_prefixes(files):
     """Collect the configuration roots that must be stripped from rustc args.
 
@@ -444,6 +462,15 @@ def node_compile_model(ctx, rule_attr, rule_file, rule_files, target, crate, arg
 
     lint_rust_flags, lint_files = lint_flags_and_files(target)
 
+    # A `rust_test` node is compiled with `--test` (or `--cfg test`) by
+    # rules_rust, and those flags come from the rule's own `rust_flags`, not
+    # from anything `construct_arguments` derives. Omitting them here rebuilds
+    # the test binary with no libtest harness, so it exits 0 having run nothing
+    # and every mutant is scored MISSED.
+    rust_flags = lint_rust_flags
+    if crate.is_test:
+        rust_flags = get_rust_test_flags(rule_attr) + rust_flags
+
     compile_inputs, out_dir, build_env_files, build_flags_files, linkstamp_outs, ambiguous_libs = collect_inputs(
         ctx = ctx,
         file = rule_file,
@@ -491,7 +518,7 @@ def node_compile_model(ctx, rule_attr, rule_file, rule_files, target, crate, arg
         linkstamp_outs = linkstamp_outs,
         ambiguous_libs = ambiguous_libs,
         output_hash = output_hash,
-        rust_flags = lint_rust_flags,
+        rust_flags = rust_flags,
         out_dir = out_dir,
         build_env_files = build_env_files,
         build_flags_files = build_flags_files,

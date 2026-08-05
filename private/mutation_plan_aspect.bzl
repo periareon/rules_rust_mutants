@@ -31,6 +31,7 @@ load("@rules_rust//rust/private:rust.bzl", "RUSTC_ATTRS")
 load(
     ":mutation_compile.bzl",
     "node_compile_model",
+    "rlocation_path",
     "stripped_path",
 )
 
@@ -145,6 +146,17 @@ def _mutation_plan_aspect_impl(target, ctx):
         output_path = stripped_path(crate_info.output),
         output_basename = crate_info.output.basename,
         output_dir = stripped_path(crate_info.output).rsplit("/", 1)[0] if "/" in stripped_path(crate_info.output) else "",
+        # Where a consumer looks this artifact up at runtime. Substituting the
+        # rebuilt artifact into the staged runfiles tree means writing a
+        # symlink at exactly this path.
+        output_rlocation_path = rlocation_path(crate_info.output, ctx.workspace_name),
+        # `render_compile_params` substitutes this for the crate-root
+        # placeholder, so each node compiles from its own staged sources rather
+        # than from the mutated crate's.
+        crate_root_path = crate_info.root.short_path,
+        # Sources, so a node that *recompiles* the mutated crate rather than
+        # linking it can be recognised. See `compute_rebuild_set`.
+        src_paths = tuple([src.short_path for src in crate_info.srcs.to_list()]),
         direct_dep_keys = _direct_dep_keys(crate_info),
         params_path = node_model.params_file.short_path,
         inputs_path = node_model.inputs_file.short_path,
@@ -187,13 +199,24 @@ mutation_plan_aspect = aspect(
     ],
 )
 
-def compute_rebuild_set(nodes, mutated_key):
+def compute_rebuild_set(nodes, mutated_key, mutated_srcs):
     """Nodes that must be recompiled when `mutated_key`'s crate is mutated.
 
-    A single forward pass over the postorder list: a node is in the set if it
-    is the mutated crate, or if any of its direct dependencies is already in
-    the set. Because postorder guarantees dependencies come first, one pass is
-    enough.
+    A single forward pass over the postorder list. A node is in the set if:
+
+    * it is the mutated crate;
+    * it shares a source file with the mutated crate; or
+    * any of its direct dependencies is already in the set.
+
+    Because postorder guarantees dependencies come first, one pass is enough.
+
+    The source-sharing rule is what makes `rust_test(crate = ":lib")` work.
+    That shape compiles the library's own sources a second time with `--test`
+    rather than linking its rlib, so there is no dependency edge from the test
+    binary to the crate under mutation. Following only edges would leave the
+    test binary un-rebuilt, and every mutant would be reported MISSED against a
+    binary compiled from un-mutated sources -- the most common way to configure
+    this rule, silently producing meaningless results.
 
     Nothing may be pruned from this set. rustc records a Strict Version Hash
     per dependency, so leaving an intermediate crate un-rebuilt produces
@@ -204,6 +227,7 @@ def compute_rebuild_set(nodes, mutated_key):
     Args:
         nodes (list[struct]): Reachable nodes in postorder.
         mutated_key (str): Key of the crate being mutated.
+        mutated_srcs (dict): Set of the mutated crate's source `short_path`s.
 
     Returns:
         list[struct]: The nodes to rebuild, in compile order.
@@ -214,9 +238,18 @@ def compute_rebuild_set(nodes, mutated_key):
         if node.key == mutated_key:
             rebuild_order.append(node)
             continue
-        for dep_key in node.direct_dep_keys:
-            if dep_key in rebuild_keys:
-                rebuild_keys[node.key] = True
-                rebuild_order.append(node)
+
+        rebuild = False
+        for src in node.src_paths:
+            if src in mutated_srcs:
+                rebuild = True
                 break
+        if not rebuild:
+            for dep_key in node.direct_dep_keys:
+                if dep_key in rebuild_keys:
+                    rebuild = True
+                    break
+        if rebuild:
+            rebuild_keys[node.key] = True
+            rebuild_order.append(node)
     return rebuild_order
