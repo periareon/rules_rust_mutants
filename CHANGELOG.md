@@ -78,6 +78,32 @@ the output for `SURVIVED` needs updating.
   cleared, so a `shard_count` on the mutation test cannot silently shard the
   wrapped test as well.
 
+- **Broken harnesses are no longer scored as catches.** A `test_targets` entry
+  that exits with a harness error (2, 126, 127), leaves
+  `$TEST_PREMATURE_EXIT_FILE` behind, or prints a Go-style `panic:` /
+  `fatal error:` line never ran the tests, so it says nothing about the mutant.
+  Crediting it as `CAUGHT` would inflate the score with empty results, so the
+  campaign fails with an explicit message instead.
+
+  Deliberately *not* treated this way: a service exiting uncleanly and
+  health-check timeouts. A mutation that crashes a service or breaks a health
+  endpoint is a legitimate catch.
+
+  Two escape hatches, because the classification is a heuristic in both
+  directions: `infra_failure_patterns` appends to the built-in patterns, and
+  `confirm_caught_runs` re-runs a *failing* target N times and scores the
+  scenario as passing (printing `FLAKY`) if any re-run succeeds, so a single
+  spurious failure is not credited as a catch.
+
+- **Analysis-time guards** reject configurations that would run happily and
+  report nothing meaningful. `rust_mutation_test` now fails at analysis when a
+  `test_targets` entry neither depends on `crate` nor recompiles its sources;
+  when the rebuild set contains a `cdylib`/`staticlib` (named through
+  `-Lnative=`/`-lstatic=`, which the runner does not substitute) or a node
+  linked with `experimental_use_cc_common_link` (which links through the C++
+  toolchain rather than rustc); and when the toolchain's exec and target triples
+  differ, since the runner executes what it compiles.
+
 - **`fail_on`** selects which outcomes fail the Bazel target. The default is
   `["missed", "timeout"]`, which tolerates unviable mutants. Set
   `fail_on = ["missed", "timeout", "unviable"]` to keep something close to the

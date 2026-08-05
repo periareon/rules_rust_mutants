@@ -177,6 +177,31 @@ def lint_flags_and_files(target):
     lints = target[LintsInfo]
     return list(lints.rustc_lint_flags), list(lints.rustc_lint_files)
 
+def uses_cc_common_link(rule_attr, toolchain):
+    """Whether rules_rust would link this node with `cc_common.link`.
+
+    Reproduces the resolution in `rustc.bzl`: the attribute is tri-state, and
+    `-1` defers to the toolchain.
+
+    It matters because in that mode rules_rust compiles with `--emit=obj` and
+    links separately through the C++ toolchain, while the runner links with
+    rustc. Rebuilding such a node would produce something structurally
+    different from the original.
+
+    Args:
+        rule_attr (struct): The underlying rule's attributes.
+        toolchain (rust_toolchain): The resolved Rust toolchain.
+
+    Returns:
+        bool: True if rules_rust links this node with `cc_common.link`.
+    """
+    setting = getattr(rule_attr, "experimental_use_cc_common_link", -1)
+    if setting == 1:
+        return True
+    if setting == 0:
+        return False
+    return bool(getattr(toolchain, "_experimental_use_cc_common_link", False))
+
 def build_mutation_test_crate(ctx, crate, toolchain, label):
     """Create a test-mode `CrateInfo` used only for canonical arg generation.
 
@@ -572,4 +597,5 @@ def node_compile_model(ctx, rule_attr, rule_file, rule_files, target, crate, arg
         rustc_env_file = rustc_env_file,
         rustc_env_files_list = rustc_env_files_list,
         compile_inputs = compile_inputs,
+        uses_cc_common_link = uses_cc_common_link(rule_attr, toolchain),
     )

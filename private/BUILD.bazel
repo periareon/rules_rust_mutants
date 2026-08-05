@@ -20,6 +20,7 @@ RUNNER_SRCS = [
 
 RUNNER_DEPS = [
     "//3rdparty/crates:globset",
+    "//3rdparty/crates:regex",
     "//3rdparty/crates:jiff",
     "//3rdparty/crates:nix",
     "//3rdparty/crates:serde_json",

@@ -92,6 +92,93 @@ def _run_entry(ctx, target):
         inherited_env = inherited_environment,
     )
 
+# Crate types the runner cannot rebuild correctly.
+#
+# A dependent names these through `-Lnative=<dir>` and `-lstatic=<name>` rather
+# than `--extern=<name>=<path>`, and the runner substitutes only the latter. The
+# rebuilt artifact would therefore never be linked, the mutation would never
+# reach the test, and every mutant would be reported MISSED -- a false negative
+# that looks exactly like a genuine test gap.
+_UNSUPPORTED_REBUILD_CRATE_TYPES = [
+    "cdylib",
+    "staticlib",
+]
+
+def _check_rebuild_set_is_supported(ctx, rebuild_order):
+    """Refuse plans the runner would execute incorrectly.
+
+    Every failure here would otherwise show up as mutants scored MISSED, which
+    is indistinguishable from a real result.
+    """
+    for node in rebuild_order:
+        if node.crate_type in _UNSUPPORTED_REBUILD_CRATE_TYPES:
+            fail(
+                ("{} has to rebuild {}, which is a `{}`. Dependents name those " +
+                 "through `-Lnative=`/`-lstatic=` rather than `--extern=`, which " +
+                 "this rule does not substitute, so the rebuilt artifact would " +
+                 "never be linked and every mutant would be reported MISSED. " +
+                 "Point `test_targets` at something that does not link {} " +
+                 "statically.").format(
+                    ctx.label,
+                    node.label,
+                    node.crate_type,
+                    node.label,
+                ),
+            )
+        if node.uses_cc_common_link:
+            fail(
+                ("{} has to rebuild {}, which rules_rust links with " +
+                 "`cc_common.link` (`experimental_use_cc_common_link`). That mode " +
+                 "compiles with `--emit=obj` and links through the C++ toolchain; " +
+                 "this rule links with rustc, so the rebuild would not reproduce " +
+                 "the original artifact.").format(ctx.label, node.label),
+            )
+
+def _check_test_targets_reach_the_crate(ctx, rebuild_order):
+    """Every listed target must be affected by the mutation.
+
+    A target that neither depends on the crate nor recompiles its sources
+    cannot observe anything the mutation changes, so it would report every
+    mutant MISSED while looking like a working configuration.
+    """
+    rebuild_keys = {node.key: True for node in rebuild_order}
+    for target in ctx.attr.test_targets:
+        if MutationCompilePlanInfo not in target:
+            fail("`test_targets` entry {} on {} was not visited by the plan aspect.".format(
+                target.label,
+                ctx.label,
+            ))
+        reachable = False
+        for node in target[MutationCompilePlanInfo].nodes.to_list():
+            if node.key in rebuild_keys:
+                reachable = True
+                break
+        if not reachable:
+            fail(
+                ("`test_targets` entry {} on {} does not transitively depend on {} " +
+                 "and does not recompile its sources, so nothing the mutation " +
+                 "changes can reach it. Every mutant would be reported MISSED.").format(
+                    target.label,
+                    ctx.label,
+                    ctx.attr.crate.label,
+                ),
+            )
+
+def _check_toolchain_can_run_what_it_builds(ctx, toolchain):
+    """The runner executes what it compiles, so the triples have to match."""
+    exec_triple = toolchain.exec_triple.str
+    target_triple = toolchain.target_triple.str if toolchain.target_triple else exec_triple
+    if exec_triple != target_triple:
+        fail(
+            ("{} builds for {} but runs on {}. Mutation testing compiles a binary " +
+             "and then executes it in the same process tree, so a cross-compiled " +
+             "target cannot be mutation-tested here.").format(
+                ctx.label,
+                target_triple,
+                exec_triple,
+            ),
+        )
+
 def _emit_plan(ctx, model):
     """Serialize the rebuild plan the runner follows.
 
@@ -141,6 +228,10 @@ def _emit_plan(ctx, model):
     for node in rebuild_order:
         overlay_dirs[node.output_dir] = True
 
+    if ctx.attr.test_targets:
+        _check_rebuild_set_is_supported(ctx, rebuild_order)
+        _check_test_targets_reach_the_crate(ctx, rebuild_order)
+
     plan = struct(
         mutated_key = mutated_key,
         rebuild_order = [
@@ -185,6 +276,7 @@ def _rust_mutation_test_impl(ctx):
         args_writer = ctx.executable._mutation_args_writer,
     )
     toolchain = model.toolchain
+    _check_toolchain_can_run_what_it_builds(ctx, toolchain)
 
     plan_file = _emit_plan(ctx, model)
 
@@ -224,6 +316,9 @@ def _rust_mutation_test_impl(ctx):
         args_content.add("--file-glob", pattern)
     for pattern in ctx.attr.exclude:
         args_content.add("--exclude-glob", pattern)
+    for pattern in ctx.attr.infra_failure_patterns:
+        args_content.add("--infra-failure-pattern", pattern)
+    args_content.add("--confirm-caught-runs", str(ctx.attr.confirm_caught_runs))
     for outcome in ctx.attr.fail_on:
         if outcome not in _FAIL_ON_VALUES:
             fail("Invalid `fail_on` value {} on {}; expected one of {}".format(
@@ -358,6 +453,16 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                   "no build timeout, matching cargo-mutants: build times vary too much " +
                   "between machines to scale safely from a single measurement.",
         ),
+        "confirm_caught_runs": attr.int(
+            default = 0,
+            doc = "How many times to re-run a *failing* `test_targets` entry before crediting " +
+                  "it as a catch. If any re-run passes, the scenario is scored as though the " +
+                  "tests passed and a `FLAKY` line is printed." +
+                  "\n\n" +
+                  "`0` (the default) trusts the first result. Raise it when a wrapped test " +
+                  "has flaky startup: a single spurious failure otherwise scores the mutant " +
+                  "`CAUGHT`, silently overstating the test suite.",
+        ),
         "crate": attr.label(
             mandatory = True,
             aspects = [mutation_plan_aspect],
@@ -406,6 +511,21 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                   "A glob containing `/` matches the whole workspace-relative path; one " +
                   "without matches a filename, or a directory and its contents, anywhere. " +
                   "Matched before `exclude`.",
+        ),
+        "infra_failure_patterns": attr.string_list(
+            doc = "Extra regular expressions that mark a failing `test_targets` entry as a " +
+                  "broken harness rather than a caught mutant. Matched per line of the run's " +
+                  "output, and *appended* to the built-in patterns (`^panic: `, " +
+                  "`^fatal error: `)." +
+                  "\n\n" +
+                  "A run classified this way fails the whole campaign with an explicit " +
+                  "message, because a harness that broke says nothing about the mutant and " +
+                  "scoring it `CAUGHT` would inflate the result. Exit codes 2, 126 and 127 " +
+                  "are treated the same way." +
+                  "\n\n" +
+                  "Deliberately not classified as infrastructure: a service exiting uncleanly " +
+                  "and health-check timeouts. A mutation that crashes a service or breaks a " +
+                  "health endpoint is a legitimate catch.",
         ),
         "minimum_test_timeout_secs": attr.int(
             default = 20,

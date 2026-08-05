@@ -2,6 +2,7 @@ load("@rules_itest//:itest.bzl", "itest_service", "service_test")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_lint_config", "rust_proc_macro", "rust_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//:defs.bzl", "rust_mutation_test")
+load(":analysis_tests.bzl", "unreachable_test_target_test")
 
 rust_lint_config(
     name = "mutation_fixture_lints",
@@ -224,6 +225,84 @@ rust_mutation_test(
     test_targets = [":data_target_test"],
 )
 
+# A `test_targets` entry that neither depends on the crate nor recompiles its
+# sources. Nothing the mutation changes can reach it, so it would report every
+# mutant MISSED while looking like a working configuration.
+rust_mutation_test(
+    name = "unreachable_test_target_subject",
+    crate = ":chain_leaf",
+    tags = ["manual"],
+    test_targets = [":data_target_test"],
+)
+
+unreachable_test_target_test(
+    name = "unreachable_test_target_test",
+    size = "small",
+    target_under_test = ":unreachable_test_target_subject",
+)
+
+# A test target whose harness falls over. The mutants must not be scored
+# CAUGHT: the tests never ran.
+rust_library(
+    name = "infra_failure_lib",
+    srcs = ["infra_failure/lib.rs"],
+    edition = "2021",
+    lint_config = ":mutation_fixture_lints",
+)
+
+rust_test(
+    name = "infra_failure_test",
+    srcs = ["infra_failure/top_test.rs"],
+    edition = "2021",
+    lint_config = ":mutation_fixture_lints",
+    tags = ["manual"],
+    deps = [":infra_failure_lib"],
+)
+
+rust_mutation_test(
+    name = "infra_failure_mutation_test",
+    size = "small",
+    crate = ":infra_failure_lib",
+    tags = ["manual"],
+    test_targets = [":infra_failure_test"],
+)
+
+# A test target that flakes on its first execution. Without
+# `confirm_caught_runs` the campaign dies reporting a broken baseline.
+rust_library(
+    name = "flaky_lib",
+    srcs = ["flaky/lib.rs"],
+    edition = "2021",
+    lint_config = ":mutation_fixture_lints",
+)
+
+rust_test(
+    name = "flaky_test",
+    srcs = ["flaky/top_test.rs"],
+    edition = "2021",
+    lint_config = ":mutation_fixture_lints",
+    tags = ["manual"],
+    deps = [":flaky_lib"],
+)
+
+rust_mutation_test(
+    name = "flaky_confirmed_mutation_test",
+    size = "medium",
+    confirm_caught_runs = 2,
+    crate = ":flaky_lib",
+    tags = ["manual"],
+    test_targets = [":flaky_test"],
+)
+
+# The same fixture without the escape hatch, to show what it is for.
+rust_mutation_test(
+    name = "flaky_unconfirmed_mutation_test",
+    size = "medium",
+    crate = ":flaky_lib",
+    tags = ["manual"],
+    test_targets = [":flaky_test"],
+)
+
 # A wrapped test binary. `service_test` is not a Rust rule and cannot be
 # rebuilt; it has to be executed as-is, finding the rebuilt inner test through
 # `SVCINIT_TEST_RLOCATION_PATH` in the staged runfiles.
@@ -434,6 +513,17 @@ sh_test(
     size = "small",
     srcs = ["mutation_plan_invariant_test.sh"],
     data = [":chain_plan_mutation_test"],
+)
+
+sh_test(
+    name = "infra_failure_classification_test",
+    size = "medium",
+    srcs = ["infra_failure_classification_test.sh"],
+    data = [
+        ":flaky_confirmed_mutation_test",
+        ":flaky_unconfirmed_mutation_test",
+        ":infra_failure_mutation_test",
+    ],
 )
 
 sh_test(

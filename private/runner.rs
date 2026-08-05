@@ -95,6 +95,8 @@ struct Args {
     exclude_globs: Vec<String>,
     allow_survivors: bool,
     fail_on: Vec<String>,
+    infra_failure_patterns: Vec<String>,
+    confirm_caught_runs: usize,
     timeouts: TimeoutOptions,
 }
 
@@ -146,6 +148,8 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
     let mut exclude_globs = Vec::new();
     let mut allow_survivors = false;
     let mut fail_on = Vec::new();
+    let mut infra_failure_patterns = Vec::new();
+    let mut confirm_caught_runs = 0usize;
     let mut timeouts = TimeoutOptions::default();
 
     let mut i = 0;
@@ -241,6 +245,22 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
             "--fail-on" => {
                 fail_on.push(next_arg_value(raw, &mut i, "--fail-on"));
             }
+            "--infra-failure-pattern" => {
+                infra_failure_patterns.push(next_arg_value(raw, &mut i, "--infra-failure-pattern"));
+            }
+            "--confirm-caught-runs" => {
+                let value = next_arg_value(raw, &mut i, "--confirm-caught-runs");
+                confirm_caught_runs = match value.parse::<usize>() {
+                    Ok(runs) => runs,
+                    Err(_) => {
+                        eprintln!(
+                            "--confirm-caught-runs must be a non-negative integer, got '{}'",
+                            value
+                        );
+                        std::process::exit(ExitCode::Usage as i32);
+                    }
+                };
+            }
             "--test-timeout-secs" => {
                 timeouts.test_timeout =
                     Some(parse_duration_arg(raw, &mut i, "--test-timeout-secs"));
@@ -320,6 +340,8 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
         exclude_globs,
         allow_survivors,
         fail_on,
+        infra_failure_patterns,
+        confirm_caught_runs,
         timeouts,
     }
 }
@@ -1213,6 +1235,93 @@ const SHARDING_ENV_VARS: &[&str] = &[
     "TEST_SHARD_STATUS_FILE",
 ];
 
+/// Exit codes that mean the harness broke rather than the test failing.
+///
+/// `2` is Go's exit code for an unrecovered panic, which is how `svcinit`'s own
+/// `must()` ends; `126` and `127` are the shell's "not executable" and "not
+/// found". A libtest binary exits `101` when a test fails, so none of these can
+/// be confused with a mutant being caught.
+const INFRA_FAILURE_EXIT_CODES: &[i32] = &[2, 126, 127];
+
+/// Output patterns that mean the harness broke.
+///
+/// Matched per line. `panic:` and `fatal error:` are Go runtime prefixes; a
+/// Rust panic reads `thread '...' panicked at`, so a mutation that makes the
+/// code under test panic is still scored as a catch.
+const DEFAULT_INFRA_FAILURE_PATTERNS: &[&str] = &["^panic: ", "^fatal error: "];
+
+/// Recognises failures that say nothing about the mutant.
+///
+/// Deliberately *not* infrastructure: `Service exited uncleanly` and
+/// health-check timeouts. A mutation that breaks a health endpoint or crashes a
+/// service on startup is a legitimate catch, and treating those as broken
+/// infrastructure would throw away real results.
+///
+/// This will misclassify genuinely flaky startup as an infrastructure error,
+/// which is why `confirm_caught_runs` exists on the other side.
+struct InfraFailures {
+    patterns: Vec<regex::Regex>,
+}
+
+impl InfraFailures {
+    fn new(extra: &[String]) -> Result<InfraFailures, String> {
+        let mut patterns = Vec::new();
+        for pattern in DEFAULT_INFRA_FAILURE_PATTERNS
+            .iter()
+            .map(|p| (*p).to_string())
+            .chain(extra.iter().cloned())
+        {
+            // `(?m)` so `^` anchors to each line rather than to the whole
+            // captured output, which is many lines of test log.
+            let anchored = format!("(?m){}", pattern);
+            patterns.push(
+                regex::Regex::new(&anchored)
+                    .map_err(|e| format!("Invalid infra failure pattern '{}': {}", pattern, e))?,
+            );
+        }
+        Ok(InfraFailures { patterns })
+    }
+
+    /// Why this failure is not the mutant's doing, if it is not.
+    fn classify(&self, exit: Exit, output: &str, premature_exit_file: &Path) -> Option<String> {
+        // A timeout is a real outcome in its own taxonomy entry, never infra.
+        if exit.is_success() || exit.is_timeout() {
+            return None;
+        }
+
+        if premature_exit_file.exists() {
+            return Some(
+                "the test left $TEST_PREMATURE_EXIT_FILE behind, meaning it exited before \
+finishing"
+                    .to_string(),
+            );
+        }
+        if let Exit::Failure(code) = exit {
+            if INFRA_FAILURE_EXIT_CODES.contains(&code) {
+                return Some(format!("it exited with {}, which is a harness error", code));
+            }
+        }
+        for pattern in &self.patterns {
+            if let Some(matched) = pattern.find(output) {
+                return Some(format!(
+                    "its output matched the infrastructure pattern {:?} at {:?}",
+                    pattern.as_str(),
+                    matched.as_str().trim_end()
+                ));
+            }
+        }
+        None
+    }
+}
+
+/// What every `test_targets` execution in a campaign shares.
+struct RunOptions<'a> {
+    base_env: &'a HashMap<OsString, OsString>,
+    workspace: &'a str,
+    infra: &'a InfraFailures,
+    confirm_caught_runs: usize,
+}
+
 /// The environment for one execution of one `test_targets` entry.
 fn test_target_env(
     run: &Run,
@@ -1377,52 +1486,115 @@ recorded output path no longer matches what rustc emits.",
     Ok(true)
 }
 
+/// One execution of one test target.
+struct RunResult {
+    exit: Exit,
+    duration: Duration,
+    output: String,
+    argv: Vec<String>,
+}
+
+/// Spawn one `test_targets` entry once, in its own scratch directory.
+fn execute_run(
+    exec: &PlanExecution<'_>,
+    run: &Run,
+    options: &RunOptions<'_>,
+    run_dir: &Path,
+    timeouts: Timeouts,
+    log_path: &Path,
+) -> Result<RunResult, String> {
+    let executable = exec
+        .stage
+        .runfiles
+        .root
+        .join(&run.executable_rlocation_path);
+    if !executable.exists() {
+        return Err(format!(
+            "{} is not present in the staged runfiles at {}",
+            run.label,
+            executable.display()
+        ));
+    }
+
+    let env = test_target_env(
+        run,
+        &exec.stage,
+        options.base_env,
+        options.workspace,
+        run_dir,
+    )?;
+
+    let mut command = Command::new(&executable);
+    command.env_clear();
+    for (key, value) in &env {
+        command.env(key, value);
+    }
+    command.current_dir(&exec.stage.runfiles.workspace_dir);
+
+    let offset = log_len(log_path);
+    let start = Instant::now();
+    let exit = run_with_timeout(&mut command, timeouts.test, log_path)?;
+    Ok(RunResult {
+        exit,
+        duration: start.elapsed(),
+        output: read_log_from(log_path, offset),
+        argv: vec![executable.display().to_string()],
+    })
+}
+
 /// Run each `test_targets` entry against the staged runfiles.
 ///
 /// Stops at the first failure: a later run that passes would make the scenario
 /// look successful, and a mutant that one test catches is caught.
 fn run_test_targets(
     exec: &PlanExecution<'_>,
-    base_env: &HashMap<OsString, OsString>,
-    workspace: &str,
+    options: &RunOptions<'_>,
     scenario_dir: &Path,
     timeouts: Timeouts,
     log_path: &Path,
     phases: &mut Vec<PhaseResult>,
 ) -> Result<(), String> {
     for (index, run) in exec.plan.runs.iter().enumerate() {
-        let executable = exec
-            .stage
-            .runfiles
-            .root
-            .join(&run.executable_rlocation_path);
-        if !executable.exists() {
+        let run_dir = scenario_dir.join(format!("run{}", index));
+        let result = execute_run(exec, run, options, &run_dir, timeouts, log_path)?;
+        let mut exit = result.exit;
+
+        // A harness that broke is not a verdict on the mutant, and calling it
+        // CAUGHT would quietly inflate the score with results that say nothing
+        // about the tests.
+        if let Some(reason) =
+            options
+                .infra
+                .classify(exit, &result.output, &run_dir.join("test.premature_exit"))
+        {
             return Err(format!(
-                "{} is not present in the staged runfiles at {}",
-                run.label,
-                executable.display()
+                "{} failed for reasons unrelated to the mutant: {}.\n{}",
+                run.label, reason, result.output
             ));
         }
 
-        let run_dir = scenario_dir.join(format!("run{}", index));
-        let env = test_target_env(run, &exec.stage, base_env, workspace, &run_dir)?;
-
-        let mut command = Command::new(&executable);
-        command.env_clear();
-        for (key, value) in &env {
-            command.env(key, value);
+        // Re-run a failure to confirm it is the mutant's doing rather than
+        // flakiness. A single flaky failure would otherwise score the mutant
+        // CAUGHT, which is a silent overstatement of the test suite.
+        if exit.is_failure() && options.confirm_caught_runs > 0 {
+            exit = confirm_failure(
+                exec,
+                run,
+                options,
+                scenario_dir,
+                index,
+                timeouts,
+                log_path,
+                exit,
+            )?;
         }
-        command.current_dir(&exec.stage.runfiles.workspace_dir);
 
-        let offset = log_len(log_path);
-        let start = Instant::now();
-        let exit = run_with_timeout(&mut command, timeouts.test, log_path)?;
         phases.push(PhaseResult {
             phase: Phase::Test,
-            duration: start.elapsed(),
+            duration: result.duration,
             process_status: exit,
-            argv: vec![executable.display().to_string()],
-            output: read_log_from(log_path, offset),
+            argv: result.argv,
+            output: result.output,
         });
 
         if exit != Exit::Success {
@@ -1432,14 +1604,40 @@ fn run_test_targets(
     Ok(())
 }
 
+/// Re-run a failing test target; a single pass makes it flaky, not a catch.
+#[allow(clippy::too_many_arguments)]
+fn confirm_failure(
+    exec: &PlanExecution<'_>,
+    run: &Run,
+    options: &RunOptions<'_>,
+    scenario_dir: &Path,
+    index: usize,
+    timeouts: Timeouts,
+    log_path: &Path,
+    original: Exit,
+) -> Result<Exit, String> {
+    for attempt in 1..=options.confirm_caught_runs {
+        let run_dir = scenario_dir.join(format!("run{}_confirm{}", index, attempt));
+        let result = execute_run(exec, run, options, &run_dir, timeouts, log_path)?;
+        if result.exit == Exit::Success {
+            println!(
+                "FLAKY: {} failed and then passed on re-run {} of {}; scoring this scenario \
+as if the tests passed rather than crediting a flake as a catch.",
+                run.label, attempt, options.confirm_caught_runs
+            );
+            return Ok(Exit::Success);
+        }
+    }
+    Ok(original)
+}
+
 /// One scenario of a multi-node campaign: rebuild the graph, run the tests.
 #[allow(clippy::too_many_arguments)]
 fn run_plan_scenario(
     exec: &PlanExecution<'_>,
     sources: &HashMap<PathBuf, String>,
     mutation: Option<(&Path, &str)>,
-    base_env: &HashMap<OsString, OsString>,
-    workspace: &str,
+    options: &RunOptions<'_>,
     timeouts: Timeouts,
     log_path: &Path,
 ) -> Result<Vec<PhaseResult>, String> {
@@ -1459,13 +1657,12 @@ fn run_plan_scenario(
         .map_err(|e| format!("Failed to create {}: {}", scenario_dir.display(), e))?;
 
     let mut phases = Vec::new();
-    if !rebuild_nodes(exec, base_env, timeouts, log_path, &mut phases)? {
+    if !rebuild_nodes(exec, options.base_env, timeouts, log_path, &mut phases)? {
         return Ok(phases);
     }
     run_test_targets(
         exec,
-        base_env,
-        workspace,
+        options,
         &scenario_dir,
         timeouts,
         log_path,
@@ -1730,6 +1927,13 @@ fn run() -> i32 {
         None => None,
     };
     let workspace = test_workspace(&cwd.clone().unwrap_or_default());
+    let infra = bail!(InfraFailures::new(&args.infra_failure_patterns));
+    let run_options = RunOptions {
+        base_env: &subprocess_env,
+        workspace: &workspace,
+        infra: &infra,
+        confirm_caught_runs: args.confirm_caught_runs,
+    };
 
     if let Some(execution) = &execution {
         println!(
@@ -1765,8 +1969,7 @@ fn run() -> i32 {
                     execution,
                     &sources,
                     mutation,
-                    &subprocess_env,
-                    &workspace,
+                    &run_options,
                     timeouts,
                     &log_path,
                 ),
@@ -1873,6 +2076,8 @@ mod tests {
             exclude_globs: Vec::new(),
             allow_survivors: false,
             fail_on: vec!["missed".to_string(), "timeout".to_string()],
+            infra_failure_patterns: Vec::new(),
+            confirm_caught_runs: 0,
             timeouts: TimeoutOptions::default(),
         }
     }
@@ -2257,5 +2462,134 @@ mod tests {
             triggered_fail_on(&lab, &fail_on),
             vec!["1 missed".to_string(), "1 timeout".to_string()]
         );
+    }
+
+    fn infra() -> InfraFailures {
+        InfraFailures::new(&[]).expect("the default patterns should compile")
+    }
+
+    /// A path that does not exist, standing in for an absent premature-exit
+    /// file. Most of these cases have nothing to do with premature exit.
+    fn no_premature_exit() -> PathBuf {
+        PathBuf::from("/nonexistent/test.premature_exit")
+    }
+
+    #[test]
+    fn a_passing_run_is_never_infrastructure() {
+        assert_eq!(
+            infra().classify(Exit::Success, "panic: boom", &no_premature_exit()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_timeout_is_not_infrastructure() {
+        // Timeout is a taxonomy entry of its own; reclassifying it would hide
+        // a mutant that made the code loop forever.
+        assert_eq!(
+            infra().classify(Exit::Timeout, "no output", &no_premature_exit()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_harness_exit_code_is_infrastructure() {
+        let reason = infra()
+            .classify(Exit::Failure(127), "", &no_premature_exit())
+            .expect("127 is a harness error");
+        assert!(reason.contains("127"), "{reason}");
+    }
+
+    #[test]
+    fn a_test_failure_exit_code_is_not_infrastructure() {
+        // 101 is what libtest exits with when a test fails, which is exactly
+        // what catching a mutant looks like.
+        assert_eq!(
+            infra().classify(
+                Exit::Failure(101),
+                "test result: FAILED",
+                &no_premature_exit()
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_go_panic_is_infrastructure_but_a_rust_panic_is_not() {
+        let infra = infra();
+        assert!(infra
+            .classify(
+                Exit::Failure(1),
+                "some output\npanic: runfiles: path may not be empty\n",
+                &no_premature_exit()
+            )
+            .is_some());
+
+        // A mutation that makes the code under test panic is a legitimate
+        // catch, and Rust's panic message must not be swept up with Go's.
+        assert_eq!(
+            infra.classify(
+                Exit::Failure(101),
+                "thread 'main' panicked at src/lib.rs:3:5:\nassertion failed\n",
+                &no_premature_exit()
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_service_exiting_uncleanly_is_not_infrastructure() {
+        // Deliberate: a mutation that crashes a service on startup, or breaks
+        // the endpoint its health check reads, is a real catch.
+        let infra = infra();
+        for output in [
+            "Service @@//test:svc exited uncleanly (exit status 1)",
+            "Health check for @@//test:svc timed out after 30s",
+        ] {
+            assert_eq!(
+                infra.classify(Exit::Failure(1), output, &no_premature_exit()),
+                None,
+                "{output}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_leftover_premature_exit_file_is_infrastructure() {
+        let dir = create_unique_temp_dir().expect("temp dir should be created");
+        let marker = dir.join("test.premature_exit");
+        fs::write(&marker, b"").expect("marker should be written");
+
+        let reason = infra()
+            .classify(Exit::Failure(1), "", &marker)
+            .expect("a leftover premature-exit file is a harness error");
+        assert!(reason.contains("TEST_PREMATURE_EXIT_FILE"), "{reason}");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn extra_patterns_are_appended_to_the_defaults() {
+        let infra = InfraFailures::new(&["^could not connect to ".to_string()])
+            .expect("the pattern should compile");
+        assert!(infra
+            .classify(
+                Exit::Failure(1),
+                "could not connect to the fixture database\n",
+                &no_premature_exit()
+            )
+            .is_some());
+        // The built-ins still apply.
+        assert!(infra
+            .classify(Exit::Failure(1), "panic: boom\n", &no_premature_exit())
+            .is_some());
+    }
+
+    #[test]
+    fn an_invalid_pattern_is_reported_rather_than_ignored() {
+        let err = InfraFailures::new(&["(unclosed".to_string()])
+            .err()
+            .expect("an invalid pattern must be rejected");
+        assert!(err.contains("Invalid infra failure pattern"), "{err}");
     }
 }

@@ -1,0 +1,20 @@
+"""Analysis-time guards on `rust_mutation_test`.
+
+Every guard here protects against the same shape of failure: a configuration
+the runner would happily execute while producing meaningless results. A
+`test_targets` entry that cannot observe the mutation reports every mutant
+`MISSED`, which is indistinguishable from a genuinely untested crate, so it has
+to be rejected before anything runs.
+"""
+
+load("@bazel_skylib//lib:unittest.bzl", "analysistest", "asserts")
+
+def _unreachable_test_target_impl(ctx):
+    env = analysistest.begin(ctx)
+    asserts.expect_failure(env, "does not transitively depend on")
+    return analysistest.end(env)
+
+unreachable_test_target_test = analysistest.make(
+    _unreachable_test_target_impl,
+    expect_failure = True,
+)

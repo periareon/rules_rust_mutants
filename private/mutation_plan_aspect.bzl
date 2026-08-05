@@ -157,6 +157,9 @@ def _mutation_plan_aspect_impl(target, ctx):
         # Sources, so a node that *recompiles* the mutated crate rather than
         # linking it can be recognised. See `compute_rebuild_set`.
         src_paths = tuple([src.short_path for src in crate_info.srcs.to_list()]),
+        # Checked at analysis time, because the runner links with rustc and
+        # this mode does not.
+        uses_cc_common_link = node_model.uses_cc_common_link,
         direct_dep_keys = _direct_dep_keys(crate_info),
         params_path = node_model.params_file.short_path,
         inputs_path = node_model.inputs_file.short_path,
