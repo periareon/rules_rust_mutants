@@ -63,6 +63,8 @@ bazel test //:my_lib_mutation_test --test_output=all
 - `mutants_config` is forwarded as `cargo mutants --config <path>`.
 - By default, survived mutants fail the Bazel test target.
 - `allow_survivors = True` reports survivors without failing.
+- `expected_survivors` gates on a checked-in list instead, and brings a
+  `<name>.update` target along to regenerate it.
 - If mutation generation produces zero mutants, the Bazel target succeeds and
   prints `No mutations generated.`.
 

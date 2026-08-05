@@ -78,6 +78,20 @@ the output for `SURVIVED` needs updating.
   cleared, so a `shard_count` on the mutation test cannot silently shard the
   wrapped test as well.
 
+- **`expected_survivors`** gates on a checked-in list of mutants known to
+  survive, instead of on `missed`. The build fails if a mutant survives that is
+  not listed *and* if a listed mutant no longer survives — a baseline that only
+  ever grows quietly stops being a guarantee.
+
+  Entries are `path: description`, with no `line:col`: line numbers churn
+  whenever anything above a mutant is edited, and this file's whole purpose is
+  to be stable across changes that have nothing to do with the mutant it names.
+
+  `rust_mutation_test` is now a macro so that setting this brings a
+  `<name>.update` target along; `bazel run //your:target.update` rewrites the
+  file from a fresh run. Without one, a baseline is a file you edit by hand from
+  a failure message, which is how baselines rot.
+
 - **Sharding** uses Bazel's own `shard_count`: no new attribute, each shard
   caches independently, it works on RBE and it composes with `--runs_per_test`.
   The `sharding` attribute picks the strategy — `slice` (the default, and

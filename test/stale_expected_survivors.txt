@@ -1,0 +1,7 @@
+# Deliberately wrong in both directions; see
+# //test:expected_survivors_support_test.
+#
+# `add` is covered by the crate's own test, so it does not survive: this entry
+# is stale. And every real survivor in untested.rs is missing, so they are all
+# unlisted.
+test/survivor/lib.rs: replace add -> i32 with 0

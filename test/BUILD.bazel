@@ -797,3 +797,33 @@ sh_test(
     srcs = ["mutants_config_forwarding_test.sh"],
     data = [":mutants_config_example_mutation_test"],
 )
+
+# A checked-in baseline of known survivors. The list is the gate: a survivor
+# that is not listed fails the target, and so does a listed mutant that no
+# longer survives, since a stale baseline quietly stops guaranteeing anything.
+rust_mutation_test(
+    name = "expected_survivors_mutation_test",
+    size = "small",
+    crate = ":survivor_example",
+    expected_survivors = "expected_survivors.txt",
+)
+
+# The same crate against a baseline that is deliberately wrong in both
+# directions, so the failure message can be checked.
+rust_mutation_test(
+    name = "stale_expected_survivors_mutation_test",
+    size = "small",
+    crate = ":survivor_example",
+    expected_survivors = "stale_expected_survivors.txt",
+    tags = ["manual"],
+)
+
+sh_test(
+    name = "expected_survivors_support_test",
+    size = "medium",
+    srcs = ["expected_survivors_support_test.sh"],
+    data = [
+        ":expected_survivors_mutation_test",
+        ":stale_expected_survivors_mutation_test",
+    ],
+)

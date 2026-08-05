@@ -105,6 +105,9 @@ struct Args {
     test_args: Vec<String>,
     sharding: Sharding,
     in_diff: Option<PathBuf>,
+    expected_survivors: Option<PathBuf>,
+    expected_survivors_source: Option<String>,
+    update_target: Option<String>,
     timeouts: TimeoutOptions,
 }
 
@@ -118,6 +121,13 @@ impl Args {
     fn effective_fail_on(&self) -> BTreeSet<String> {
         let mut set: BTreeSet<String> = self.fail_on.iter().cloned().collect();
         if self.allow_survivors {
+            set.remove("missed");
+        }
+        // A checked-in baseline is a stricter gate than `missed`: it fails on a
+        // survivor that is not listed *and* on a listed one that no longer
+        // survives. Leaving `missed` in as well would fail every run that has
+        // any survivor at all, which is the entire point of having a baseline.
+        if self.expected_survivors.is_some() {
             set.remove("missed");
         }
         set
@@ -162,6 +172,9 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
     let mut test_args = Vec::new();
     let mut sharding = Sharding::default();
     let mut in_diff = None;
+    let mut expected_survivors = None;
+    let mut expected_survivors_source = None;
+    let mut update_target = None;
     let mut timeouts = TimeoutOptions::default();
 
     let mut i = 0;
@@ -266,6 +279,20 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
                         std::process::exit(ExitCode::Usage as i32);
                     }
                 };
+            }
+            "--expected-survivors" => {
+                expected_survivors = Some(PathBuf::from(next_arg_value(
+                    raw,
+                    &mut i,
+                    "--expected-survivors",
+                )));
+            }
+            "--expected-survivors-source" => {
+                expected_survivors_source =
+                    Some(next_arg_value(raw, &mut i, "--expected-survivors-source"));
+            }
+            "--update-target" => {
+                update_target = Some(next_arg_value(raw, &mut i, "--update-target"));
             }
             "--in-diff" => {
                 in_diff = Some(PathBuf::from(next_arg_value(raw, &mut i, "--in-diff")));
@@ -389,6 +416,9 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
         test_args,
         sharding,
         in_diff,
+        expected_survivors,
+        expected_survivors_source,
+        update_target,
         timeouts,
     }
 }
@@ -1978,6 +2008,94 @@ fn triggered_fail_on(lab: &LabOutcome, fail_on: &BTreeSet<String>) -> Vec<String
         .collect()
 }
 
+/// Environment variable the `.update` target sets to rewrite the baseline.
+///
+/// An internal contract between `rust_mutation_test` and the sibling target the
+/// macro generates, rather than user-facing configuration.
+const UPDATE_EXPECTED_SURVIVORS_ENV: &str = "RUST_MUTATION_UPDATE_EXPECTED_SURVIVORS";
+
+/// The names of the mutants this run reported as MISSED, in a stable order.
+///
+/// Keyed on `unlocated_name` -- `path: description`, with no `line:col`. Line
+/// numbers churn whenever anything above a mutant is edited, and a checked-in
+/// baseline whose whole purpose is to be stable cannot be keyed on something
+/// that moves with unrelated edits.
+fn surviving_mutant_names(lab: &LabOutcome) -> Vec<String> {
+    let mut names: Vec<String> = lab
+        .outcomes_with_summary(SummaryOutcome::MissedMutant)
+        .filter_map(|outcome| outcome.scenario.mutant())
+        .map(|mutant| mutant.unlocated_name.clone())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The baseline as it is checked in.
+///
+/// Blank lines and `#` comments are ignored, so the file can explain itself.
+fn read_expected_survivors(path: &Path) -> Result<BTreeSet<String>, String> {
+    let content = fs::read_to_string(path).map_err(|e| {
+        format!(
+            "Failed to read expected_survivors {}: {}",
+            path.display(),
+            e
+        )
+    })?;
+    Ok(content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(ToOwned::to_owned)
+        .collect())
+}
+
+/// What a checked-in baseline says about this run.
+///
+/// Both directions are a failure. A new survivor is a test gap that appeared. A
+/// mutant that no longer survives means the baseline is stale, and a stale
+/// baseline quietly stops being a guarantee -- it would keep excusing a mutant
+/// that is now covered while nobody notices the file has rotted.
+fn compare_expected_survivors(expected: &BTreeSet<String>, actual: &[String]) -> Vec<String> {
+    let actual_set: BTreeSet<&str> = actual.iter().map(String::as_str).collect();
+    let mut problems = Vec::new();
+
+    let new: Vec<&str> = actual_set
+        .iter()
+        .filter(|name| !expected.contains(**name))
+        .copied()
+        .collect();
+    if !new.is_empty() {
+        problems.push(format!(
+            "{} mutant(s) survived that the baseline does not list:\n{}",
+            new.len(),
+            new.iter()
+                .map(|name| format!("  + {}", name))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+
+    let fixed: Vec<&str> = expected
+        .iter()
+        .filter(|name| !actual_set.contains(name.as_str()))
+        .map(String::as_str)
+        .collect();
+    if !fixed.is_empty() {
+        problems.push(format!(
+            "{} mutant(s) in the baseline no longer survive:\n{}",
+            fixed.len(),
+            fixed
+                .iter()
+                .map(|name| format!("  - {}", name))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+
+    problems
+}
+
 /// The shard Bazel assigned this invocation, if `shard_count` is set.
 ///
 /// Sharding is Bazel-native rather than an attribute of this rule: it needs no
@@ -2320,19 +2438,87 @@ fn run() -> i32 {
         println!("Wrote mutants.out to the test outputs (test.outputs/outputs.zip).");
     }
 
-    let fail_on = args.effective_fail_on();
-    let triggered = triggered_fail_on(&lab, &fail_on);
-    if triggered.is_empty() {
+    let survivors = surviving_mutant_names(&lab);
+
+    // The `.update` target's half of the contract: rewrite the baseline from
+    // this run and say nothing about whether it passed.
+    if let Some(destination) = std::env::var_os(UPDATE_EXPECTED_SURVIVORS_ENV) {
+        let destination = PathBuf::from(destination);
+        // A generated header, because the file is rewritten wholesale and a
+        // hand-written one would be lost on the first update.
+        let mut content = format!(
+            "# Mutants that are known to survive, one per line.\n\
+             #\n\
+             # Regenerate with:\n\
+             #   bazel run {}\n\
+             #\n\
+             # Entries are `path: description` with no line:col, so an unrelated edit\n\
+             # above a mutant does not churn this file.\n\
+             #\n\
+             # A survivor that is not listed here fails the build, and so does a listed\n\
+             # mutant that no longer survives.\n",
+            args.update_target.as_deref().unwrap_or("<target>.update")
+        );
+        for survivor in &survivors {
+            content.push_str(survivor);
+            content.push('\n');
+        }
+        if let Err(e) = fs::write(&destination, content) {
+            eprintln!("Failed to write {}: {}", destination.display(), e);
+            return ExitCode::Software as i32;
+        }
+        println!();
+        println!("Recorded {} surviving mutant(s).", survivors.len());
         return 0;
     }
 
-    eprintln!();
-    eprintln!("Mutation testing failed: {}.", triggered.join(", "));
-    eprintln!(
-        "This target fails on: {}. Adjust the `fail_on` attribute of `rust_mutation_test` to change that.",
-        fail_on.iter().cloned().collect::<Vec<_>>().join(", ")
-    );
-    1
+    let mut failed = false;
+    if let Some(baseline_path) = &args.expected_survivors {
+        let expected = match read_expected_survivors(baseline_path) {
+            Ok(expected) => expected,
+            Err(e) => {
+                eprintln!("{}", e);
+                return ExitCode::Software as i32;
+            }
+        };
+        let problems = compare_expected_survivors(&expected, &survivors);
+        if !problems.is_empty() {
+            failed = true;
+            eprintln!();
+            eprintln!(
+                "The surviving mutants do not match {}:",
+                args.expected_survivors_source
+                    .as_deref()
+                    .unwrap_or("expected_survivors")
+            );
+            for problem in &problems {
+                eprintln!();
+                eprintln!("{}", problem);
+            }
+            if let Some(update_target) = &args.update_target {
+                eprintln!();
+                eprintln!("Run `bazel run {}` to update it.", update_target);
+            }
+        }
+    }
+
+    let fail_on = args.effective_fail_on();
+    let triggered = triggered_fail_on(&lab, &fail_on);
+    if !triggered.is_empty() {
+        failed = true;
+        eprintln!();
+        eprintln!("Mutation testing failed: {}.", triggered.join(", "));
+        eprintln!(
+            "This target fails on: {}. Adjust the `fail_on` attribute of `rust_mutation_test` to change that.",
+            fail_on.iter().cloned().collect::<Vec<_>>().join(", ")
+        );
+    }
+
+    if failed {
+        1
+    } else {
+        0
+    }
 }
 
 fn main() {
@@ -2375,6 +2561,9 @@ mod tests {
             test_args: Vec::new(),
             sharding: Sharding::default(),
             in_diff: None,
+            expected_survivors: None,
+            expected_survivors_source: None,
+            update_target: None,
             timeouts: TimeoutOptions::default(),
         }
     }
