@@ -11,6 +11,7 @@ mod outcome;
 mod plan;
 mod process;
 mod report;
+mod select;
 mod stage;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -35,6 +36,7 @@ use outcome::{
 use plan::{Plan, Run};
 use process::{run_with_timeout, TimeoutOptions, Timeouts};
 use report::Output;
+use select::{DiffSelection, Shard, Sharding};
 use stage::{RunfilesSource, Stage};
 
 /// Safety margin subtracted from Bazel's `TEST_TIMEOUT`.
@@ -101,6 +103,8 @@ struct Args {
     confirm_caught_runs: usize,
     jobs: usize,
     test_args: Vec<String>,
+    sharding: Sharding,
+    in_diff: Option<PathBuf>,
     timeouts: TimeoutOptions,
 }
 
@@ -156,6 +160,8 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
     let mut confirm_caught_runs = 0usize;
     let mut jobs = 1usize;
     let mut test_args = Vec::new();
+    let mut sharding = Sharding::default();
+    let mut in_diff = None;
     let mut timeouts = TimeoutOptions::default();
 
     let mut i = 0;
@@ -250,6 +256,19 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
             }
             "--fail-on" => {
                 fail_on.push(next_arg_value(raw, &mut i, "--fail-on"));
+            }
+            "--sharding" => {
+                let value = next_arg_value(raw, &mut i, "--sharding");
+                sharding = match Sharding::parse(&value) {
+                    Ok(sharding) => sharding,
+                    Err(e) => {
+                        eprintln!("{}", e);
+                        std::process::exit(ExitCode::Usage as i32);
+                    }
+                };
+            }
+            "--in-diff" => {
+                in_diff = Some(PathBuf::from(next_arg_value(raw, &mut i, "--in-diff")));
             }
             "--test-arg" => {
                 test_args.push(next_arg_value(raw, &mut i, "--test-arg"));
@@ -368,6 +387,8 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
         confirm_caught_runs,
         jobs,
         test_args,
+        sharding,
+        in_diff,
         timeouts,
     }
 }
@@ -1957,6 +1978,104 @@ fn triggered_fail_on(lab: &LabOutcome, fail_on: &BTreeSet<String>) -> Vec<String
         .collect()
 }
 
+/// The shard Bazel assigned this invocation, if `shard_count` is set.
+///
+/// Sharding is Bazel-native rather than an attribute of this rule: it needs no
+/// new configuration surface, each shard caches independently, it works on RBE,
+/// and it composes with `--runs_per_test`.
+fn bazel_shard() -> Option<Result<Shard, String>> {
+    let index: usize = std::env::var("TEST_SHARD_INDEX")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let total: usize = std::env::var("TEST_TOTAL_SHARDS")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    // Bazel sets both to sentinel values when sharding is off.
+    if total <= 1 {
+        return None;
+    }
+    Some(Shard::new(index, total))
+}
+
+/// Tell Bazel this test understands sharding.
+///
+/// Mandatory: without the handshake Bazel fails the test outright with "Sharding
+/// requested, but the test runner did not advertise support for it", however
+/// well the run itself went.
+fn acknowledge_sharding() -> Result<(), String> {
+    let Some(path) = std::env::var_os("TEST_SHARD_STATUS_FILE") else {
+        return Ok(());
+    };
+    let path = PathBuf::from(path);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
+    }
+    fs::write(&path, b"").map_err(|e| format!("Failed to touch {}: {}", path.display(), e))
+}
+
+/// Narrow the mutant list to what this invocation is responsible for.
+///
+/// Both narrowings are *selection*: a mutant another shard owns, or one the
+/// diff does not touch, is neither caught nor missed and simply does not appear
+/// in this run's score.
+fn select_mutants(args: &Args, mutants: Vec<Mutant>) -> Result<Vec<Mutant>, String> {
+    let mut mutants = mutants;
+
+    if let Some(diff_path) = &args.in_diff {
+        let diff = fs::read(diff_path)
+            .map_err(|e| format!("Failed to read {}: {}", diff_path.display(), e))?;
+        // A diff can carry non-UTF-8 in files that are not Rust sources, and
+        // Rust must be UTF-8, so lossy decoding cannot lose anything relevant.
+        let diff = String::from_utf8_lossy(&diff);
+        let total = mutants.len();
+        mutants = match select::select_in_diff(mutants, &diff) {
+            DiffSelection::Selected(selected) => {
+                println!(
+                    "Mutating {} of {} mutants that {} touches.",
+                    selected.len(),
+                    total,
+                    diff_path.display()
+                );
+                selected
+            }
+            DiffSelection::NoSourceFiles => {
+                println!(
+                    "{} changes none of the sources this target mutates.",
+                    diff_path.display()
+                );
+                Vec::new()
+            }
+            DiffSelection::NoMutants => {
+                println!(
+                    "{} changes sources this target mutates, but no mutant falls on a changed line.",
+                    diff_path.display()
+                );
+                Vec::new()
+            }
+        };
+    }
+
+    if let Some(shard) = bazel_shard() {
+        let shard = shard?;
+        let total = mutants.len();
+        mutants = args.sharding.select(shard, mutants);
+        println!(
+            "Shard {} of {}: evaluating {} of {} mutants.",
+            shard.k,
+            shard.n,
+            mutants.len(),
+            total
+        );
+    }
+
+    Ok(mutants)
+}
+
 /// When Bazel will kill this test, less a margin.
 ///
 /// `TEST_TIMEOUT` is set by Bazel from the target's `timeout`/`size`. Being
@@ -1972,6 +2091,12 @@ fn bazel_deadline() -> Option<Instant> {
 
 fn run() -> i32 {
     ensure_external_symlink();
+    if let Err(e) = acknowledge_sharding() {
+        // Bazel fails the test outright without this handshake, so a failure
+        // here has to be reported rather than silently skipped.
+        eprintln!("{}", e);
+        return ExitCode::Software as i32;
+    }
     let args = load_args_from_env()
         .or_else(load_args_from_argv0)
         .unwrap_or_else(parse_args);
@@ -2054,6 +2179,10 @@ fn run() -> i32 {
             return ExitCode::Software as i32;
         }
     };
+
+    // Sharding and `in_diff` narrow the list *before* anything is staged, so
+    // work is only set up for the mutants this invocation actually owns.
+    let mutants = bail!(select_mutants(&args, mutants));
 
     let plan = match &args.plan_file {
         Some(plan_file) => bail!(Plan::load(plan_file)),
@@ -2244,6 +2373,8 @@ mod tests {
             confirm_caught_runs: 0,
             jobs: 1,
             test_args: Vec::new(),
+            sharding: Sharding::default(),
+            in_diff: None,
             timeouts: TimeoutOptions::default(),
         }
     }

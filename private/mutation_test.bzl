@@ -320,6 +320,9 @@ def _rust_mutation_test_impl(ctx):
         args_content.add("--infra-failure-pattern", pattern)
     args_content.add("--confirm-caught-runs", str(ctx.attr.confirm_caught_runs))
     args_content.add("--jobs", str(ctx.attr.jobs))
+    args_content.add("--sharding", ctx.attr.sharding)
+    if ctx.file.in_diff:
+        args_content.add("--in-diff", ctx.file.in_diff.short_path)
     for test_arg in ctx.attr.test_args:
         args_content.add("--test-arg", test_arg)
     for outcome in ctx.attr.fail_on:
@@ -357,7 +360,8 @@ def _rust_mutation_test_impl(ctx):
             toolchain.cargo,
             cargo_mutants_tool,
         ] + model.compile_inputs_list +
-        ([ctx.file.mutants_config] if ctx.file.mutants_config else []),
+        ([ctx.file.mutants_config] if ctx.file.mutants_config else []) +
+        ([ctx.file.in_diff] if ctx.file.in_diff else []),
     )
 
     plan_inputs = [
@@ -515,6 +519,19 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                   "without matches a filename, or a directory and its contents, anywhere. " +
                   "Matched before `exclude`.",
         ),
+        "in_diff": attr.label(
+            allow_single_file = True,
+            doc = "A unified diff. Only mutants whose span falls on a line the diff changes " +
+                  "are evaluated; everything else is neither caught nor missed and does not " +
+                  "appear in the score." +
+                  "\n\n" +
+                  "The diff must describe the tree being built, since its line numbers are " +
+                  "read against the sources on disk. In CI, write `git diff` to a file in the " +
+                  "workspace before invoking Bazel and point this at it." +
+                  "\n\n" +
+                  "A diff that touches no mutated source succeeds having evaluated nothing: a " +
+                  "change to documentation has nothing to mutation-test.",
+        ),
         "infra_failure_patterns": attr.string_list(
             doc = "Extra regular expressions that mark a failing `test_targets` entry as a " +
                   "broken harness rather than a caught mutant. Matched per line of the run's " +
@@ -556,6 +573,22 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
         ),
         "rustc_flags": attr.string_list(
             doc = "Additional flags passed through to rustc when compiling the baseline and mutant test binaries.",
+        ),
+        "sharding": attr.string(
+            default = "slice",
+            values = [
+                "slice",
+                "round-robin",
+            ],
+            doc = "How mutants are distributed when Bazel's own `shard_count` is set on this " +
+                  "target. `slice` (the default, and cargo-mutants') gives each shard a " +
+                  "consecutive run of mutants, so successive builds within a shard differ " +
+                  "less and rustc has more to reuse. `round-robin` balances shard durations " +
+                  "better at the cost of build time." +
+                  "\n\n" +
+                  "Sharding uses `shard_count` rather than an attribute of this rule: each " +
+                  "shard then caches independently, works on RBE, and composes with " +
+                  "`--runs_per_test`.",
         ),
         "skip_calls": attr.string_list(
             doc = "Function and method names whose calls should not be mutated. Forwarded " +

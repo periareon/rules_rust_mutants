@@ -15,6 +15,7 @@ RUNNER_SRCS = [
     "process.rs",
     "report.rs",
     "runner.rs",
+    "select.rs",
     "stage.rs",
 ]
 

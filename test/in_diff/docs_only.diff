@@ -1,0 +1,10 @@
+A change that touches no Rust source at all. There is nothing to
+mutation-test, which is a success rather than an error.
+
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -1,2 +1,3 @@
+ # rules_rust_mutants
++
+ Mutation testing for Rust under Bazel.

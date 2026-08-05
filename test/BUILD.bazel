@@ -225,6 +225,52 @@ rust_mutation_test(
     test_targets = [":data_target_test"],
 )
 
+# Bazel-native sharding, run for real rather than simulated: without the
+# `TEST_SHARD_STATUS_FILE` handshake Bazel fails the test outright, however well
+# the run itself went, so this target existing is the check.
+rust_mutation_test(
+    name = "sharded_example_mutation_test",
+    size = "medium",
+    crate = ":multifile_example",
+    shard_count = 3,
+)
+
+# The same fixture, driven through simulated shard variables so the partition
+# can be checked from one process.
+rust_mutation_test(
+    name = "shardable_mutation_test",
+    size = "medium",
+    crate = ":multifile_example",
+    fail_on = [],
+    tags = ["manual"],
+)
+
+rust_mutation_test(
+    name = "shardable_round_robin_mutation_test",
+    size = "medium",
+    crate = ":multifile_example",
+    fail_on = [],
+    sharding = "round-robin",
+    tags = ["manual"],
+)
+
+rust_mutation_test(
+    name = "in_diff_mutation_test",
+    size = "small",
+    crate = ":multifile_example",
+    fail_on = [],
+    in_diff = "in_diff/math_only.diff",
+    tags = ["manual"],
+)
+
+rust_mutation_test(
+    name = "in_diff_docs_only_mutation_test",
+    size = "small",
+    crate = ":multifile_example",
+    in_diff = "in_diff/docs_only.diff",
+    tags = ["manual"],
+)
+
 # The same two fixtures again under `jobs`, so the parallel results can be
 # compared against the sequential ones character for character. The chain one
 # is the interesting case: each worker needs its own staged tree, or two
@@ -535,6 +581,18 @@ sh_test(
     size = "small",
     srcs = ["mutation_plan_invariant_test.sh"],
     data = [":chain_plan_mutation_test"],
+)
+
+sh_test(
+    name = "shard_and_diff_support_test",
+    size = "large",
+    srcs = ["shard_and_diff_support_test.sh"],
+    data = [
+        ":in_diff_docs_only_mutation_test",
+        ":in_diff_mutation_test",
+        ":shardable_mutation_test",
+        ":shardable_round_robin_mutation_test",
+    ],
 )
 
 sh_test(

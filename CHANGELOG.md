@@ -78,6 +78,25 @@ the output for `SURVIVED` needs updating.
   cleared, so a `shard_count` on the mutation test cannot silently shard the
   wrapped test as well.
 
+- **Sharding** uses Bazel's own `shard_count`: no new attribute, each shard
+  caches independently, it works on RBE and it composes with `--runs_per_test`.
+  The `sharding` attribute picks the strategy — `slice` (the default, and
+  cargo-mutants') gives each shard a consecutive run of mutants so successive
+  builds within a shard differ less; `round-robin` balances durations better at
+  the cost of build time.
+
+  Note that a `shard_count` on any target that *invokes* a mutation test is
+  inherited by it through the environment, which would silently run a fraction
+  of the mutants. Every `sh_test` in this repo now clears the sharding
+  variables; do the same in any wrapper of your own.
+
+- **`in_diff`** restricts a run to mutants whose span falls on a line a unified
+  diff changes, so a pull-request check only tests what the change touched. A
+  diff that touches no mutated source succeeds having evaluated nothing.
+
+  Both of these are *selection*: a mutant another shard owns, or one the diff
+  does not touch, is neither caught nor missed and does not appear in the score.
+
 - **`jobs`** evaluates several mutants at a time (`0` means one worker per
   core). It defaults to `1`, leaving parallelism to Bazel, which is already
   running other targets alongside this one; raise it when a single
