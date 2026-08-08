@@ -26,8 +26,18 @@ use nix::unistd::Pid;
 
 use crate::outcome::Exit;
 
-/// How frequently to check whether a subprocess has finished.
-const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How long to wait before the first check that a subprocess has finished.
+const WAIT_POLL_MIN: Duration = Duration::from_millis(1);
+
+/// Ceiling on the wait between checks.
+///
+/// The interval doubles from [`WAIT_POLL_MIN`] up to this. A flat 50ms poll
+/// costs 25ms on average after every child exits, and a scenario is one child
+/// per rebuilt crate plus one per test target -- so a plan with five nodes and
+/// two test targets paid nearly 0.2s per mutant doing nothing. Backing off
+/// keeps that cost proportional to how long the child actually ran, while
+/// still not spinning on a build that takes minutes.
+const WAIT_POLL_MAX: Duration = Duration::from_millis(50);
 
 /// How long to wait for a SIGTERMed process group to exit before SIGKILLing it.
 ///
@@ -93,11 +103,18 @@ fn open_log(log_path: &Path) -> Result<File, String> {
         .map_err(|e| format!("Failed to open log {}: {}", log_path.display(), e))
 }
 
+/// Sleep for the current backoff interval, then lengthen it.
+fn back_off(interval: &mut Duration) {
+    sleep(*interval);
+    *interval = (*interval * 2).min(WAIT_POLL_MAX);
+}
+
 /// Terminate a child's whole process group, escalating SIGTERM to SIGKILL.
 fn terminate_group(child: &mut std::process::Child) -> Result<(), String> {
     signal_group(child, Signal::SIGTERM)?;
 
     let deadline = Instant::now() + TERMINATE_GRACE;
+    let mut interval = WAIT_POLL_MIN;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return Ok(()),
@@ -107,7 +124,7 @@ fn terminate_group(child: &mut std::process::Child) -> Result<(), String> {
         if Instant::now() >= deadline {
             break;
         }
-        sleep(WAIT_POLL_INTERVAL);
+        back_off(&mut interval);
     }
 
     signal_group(child, Signal::SIGKILL)?;
@@ -141,6 +158,9 @@ pub fn run_with_timeout(
         .spawn()
         .map_err(|e| format!("Failed to spawn subprocess: {}", e))?;
     let start = Instant::now();
+    // Reset per spawn: a scenario runs many short children, and each of them
+    // deserves the short first wait.
+    let mut interval = WAIT_POLL_MIN;
 
     loop {
         match child.try_wait() {
@@ -156,7 +176,7 @@ pub fn run_with_timeout(
             }
         }
 
-        sleep(WAIT_POLL_INTERVAL);
+        back_off(&mut interval);
     }
 }
 

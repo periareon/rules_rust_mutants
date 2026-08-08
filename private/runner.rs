@@ -865,6 +865,106 @@ impl Filters<'_> {
     }
 }
 
+/// Where one enumeration worker leaves one source file's mutants, or the error
+/// that stopped it.
+type EnumerationSlot = Mutex<Option<Result<Vec<Mutant>, String>>>;
+
+/// Enumerate one source file's mutants with its own cargo-mutants process.
+fn enumerate_source(
+    source_path: &Path,
+    source: &str,
+    cargo_mutants: &Path,
+    cargo: &Path,
+    mutants_config: Option<&Path>,
+    filters: &Filters<'_>,
+    base_env: &HashMap<OsString, OsString>,
+) -> Result<Vec<Mutant>, String> {
+    let mut command = Command::new(cargo_mutants);
+    configure_command_env(&mut command, base_env)
+        .env("CARGO", cargo)
+        .arg("mutants")
+        .arg("--list")
+        .arg("--json")
+        .arg("--diff")
+        .arg("--Zmutate-file")
+        .arg(source_path);
+    if let Some(config) = mutants_config {
+        command.arg("--config").arg(config);
+    }
+    filters.apply_to(&mut command);
+
+    let output = command.output().map_err(|e| {
+        format!(
+            "Failed to run cargo-mutants --Zmutate-file for {}: {}",
+            source_path.display(),
+            e
+        )
+    })?;
+
+    if !output.status.success() {
+        return Err(format!(
+            "cargo-mutants --Zmutate-file failed for {}:\n{}",
+            source_path.display(),
+            format_streams(&output.stdout, &output.stderr)
+        ));
+    }
+
+    let json = String::from_utf8_lossy(&output.stdout);
+    let raw_mutants = parse_mutants_json(&json)?;
+
+    let display = display_path(source_path);
+    let file_basename = basename(source_path);
+    let mut mutants = Vec::with_capacity(raw_mutants.len());
+    for raw in raw_mutants {
+        // cargo-mutants reports paths relative to the mutated file's own
+        // directory; recover the workspace-relative form we already know.
+        let name = rewrite_mutant_name(&raw.name, &file_basename, &display);
+        let unlocated = unlocated_name(&name, &display, raw.span_start_line, raw.span_start_column);
+        let diff = rewrite_diff_paths(&raw.diff, &file_basename, &display);
+
+        let mutated_source = apply_unified_diff(source, &raw.diff).map_err(|e| {
+            format!(
+                "Failed to apply cargo-mutants diff for {} ({}): {}",
+                source_path.display(),
+                name,
+                e
+            )
+        })?;
+
+        // Guard against patching the wrong region: that would score a
+        // mutant other than the one being reported.
+        verify_mutation_confined(
+            source,
+            &mutated_source,
+            raw.span_start_line,
+            raw.span_end_line,
+        )
+        .map_err(|e| format!("Mutation {} was applied incorrectly: {}", name, e))?;
+
+        // The change alone, with the `path: ` prefix stripped back off.
+        let description = unlocated
+            .strip_prefix(&format!("{}: ", display))
+            .unwrap_or(&unlocated)
+            .to_string();
+
+        mutants.push(Mutant {
+            source_path: source_path.to_path_buf(),
+            name,
+            unlocated_name: unlocated,
+            genre: raw.genre,
+            span_start_line: raw.span_start_line,
+            span_end_line: raw.span_end_line,
+            span_start_column: raw.span_start_column,
+            span_end_column: raw.span_end_column,
+            description,
+            mutated_source,
+            diff,
+        });
+    }
+
+    Ok(mutants)
+}
+
 fn collect_mutants_with_cargo_mutants(
     cargo_mutants: &Path,
     cargo: &Path,
@@ -872,6 +972,7 @@ fn collect_mutants_with_cargo_mutants(
     filters: &Filters<'_>,
     sources: &HashMap<PathBuf, String>,
     base_env: &HashMap<OsString, OsString>,
+    jobs: usize,
 ) -> Result<Vec<Mutant>, String> {
     let mut source_paths: Vec<PathBuf> = sources.keys().cloned().collect();
     source_paths.sort();
@@ -886,93 +987,57 @@ fn collect_mutants_with_cargo_mutants(
         );
     }
 
-    let mut mutants = Vec::new();
-    for source_path in source_paths {
-        let source = sources
-            .get(&source_path)
-            .ok_or_else(|| format!("Missing source content for {}", source_path.display()))?;
+    // One blocking cargo-mutants process per source file, which on a crate with
+    // any size to it is the whole of enumeration. Results go into a slot per
+    // file and are flattened in `source_paths` order, so the mutant list is the
+    // same however the work was scheduled -- sharding slices it, and the
+    // `sh_test`s grep the report it produces.
+    let slots: Vec<EnumerationSlot> = source_paths.iter().map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let workers = jobs.max(1).min(source_paths.len().max(1));
 
-        let mut command = Command::new(cargo_mutants);
-        configure_command_env(&mut command, base_env)
-            .env("CARGO", cargo)
-            .arg("mutants")
-            .arg("--list")
-            .arg("--json")
-            .arg("--diff")
-            .arg("--Zmutate-file")
-            .arg(&source_path);
-        if let Some(config) = mutants_config {
-            command.arg("--config").arg(config);
-        }
-        filters.apply_to(&mut command);
-
-        let output = command.output().map_err(|e| {
-            format!(
-                "Failed to run cargo-mutants --Zmutate-file for {}: {}",
-                source_path.display(),
-                e
-            )
-        })?;
-
-        if !output.status.success() {
-            return Err(format!(
-                "cargo-mutants --Zmutate-file failed for {}:\n{}",
-                source_path.display(),
-                format_streams(&output.stdout, &output.stderr)
-            ));
-        }
-
-        let json = String::from_utf8_lossy(&output.stdout);
-        let raw_mutants = parse_mutants_json(&json)?;
-
-        let display = display_path(&source_path);
-        let file_basename = basename(&source_path);
-        for raw in raw_mutants {
-            // cargo-mutants reports paths relative to the mutated file's own
-            // directory; recover the workspace-relative form we already know.
-            let name = rewrite_mutant_name(&raw.name, &file_basename, &display);
-            let unlocated =
-                unlocated_name(&name, &display, raw.span_start_line, raw.span_start_column);
-            let diff = rewrite_diff_paths(&raw.diff, &file_basename, &display);
-
-            let mutated_source = apply_unified_diff(source, &raw.diff).map_err(|e| {
-                format!(
-                    "Failed to apply cargo-mutants diff for {} ({}): {}",
-                    source_path.display(),
-                    name,
-                    e
-                )
-            })?;
-
-            // Guard against patching the wrong region: that would score a
-            // mutant other than the one being reported.
-            verify_mutation_confined(
-                source,
-                &mutated_source,
-                raw.span_start_line,
-                raw.span_end_line,
-            )
-            .map_err(|e| format!("Mutation {} was applied incorrectly: {}", name, e))?;
-
-            // The change alone, with the `path: ` prefix stripped back off.
-            let description = unlocated
-                .strip_prefix(&format!("{}: ", display))
-                .unwrap_or(&unlocated)
-                .to_string();
-
-            mutants.push(Mutant {
-                source_path: source_path.clone(),
-                name,
-                unlocated_name: unlocated,
-                genre: raw.genre,
-                span_start_line: raw.span_start_line,
-                span_end_line: raw.span_end_line,
-                span_start_column: raw.span_start_column,
-                span_end_column: raw.span_end_column,
-                description,
-                mutated_source,
-                diff,
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let slots = &slots;
+            let next = &next;
+            let source_paths = &source_paths;
+            scope.spawn(move || loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(source_path) = source_paths.get(index) else {
+                    break;
+                };
+                let result = match sources.get(source_path) {
+                    Some(source) => enumerate_source(
+                        source_path,
+                        source,
+                        cargo_mutants,
+                        cargo,
+                        mutants_config,
+                        filters,
+                        base_env,
+                    ),
+                    None => Err(format!(
+                        "Missing source content for {}",
+                        source_path.display()
+                    )),
+                };
+                *slots[index]
+                    .lock()
+                    .expect("no enumeration worker panics while holding a result slot") =
+                    Some(result);
             });
+        }
+    });
+
+    let mut mutants = Vec::new();
+    for slot in slots {
+        match slot
+            .into_inner()
+            .expect("no enumeration worker panics while holding a result slot")
+        {
+            Some(Ok(found)) => mutants.extend(found),
+            Some(Err(e)) => return Err(e),
+            None => return Err("An enumeration worker left a source unvisited".to_string()),
         }
     }
 
@@ -986,6 +1051,7 @@ fn collect_mutants(
     mutants_config: Option<&Path>,
     filters: &Filters<'_>,
     base_env: &HashMap<OsString, OsString>,
+    jobs: usize,
 ) -> Result<Vec<Mutant>, String> {
     if !cargo_mutants_available(cargo_mutants, base_env) {
         return Err(format!(
@@ -1001,6 +1067,7 @@ fn collect_mutants(
         filters,
         sources,
         base_env,
+        jobs,
     )
 }
 
@@ -1362,6 +1429,38 @@ struct PlanExecution<'a> {
     node_envs: Vec<HashMap<String, String>>,
 }
 
+/// Build one staged tree per worker, concurrently.
+///
+/// A tree is a full copy of the compile inputs plus a symlink mirror of the
+/// consumer's runfiles, and the trees are independent of each other. Building
+/// them one after another leaves the campaign waiting on N trees before the
+/// baseline can start, which under `jobs` is most of the setup cost.
+///
+/// The baseline still waits for all N rather than starting on the first: the
+/// handoff that would let it overlap has to reach into the campaign loop, and
+/// with the trees built in parallel there is only one tree's worth of time left
+/// to hide.
+fn build_per_worker<T, F>(workers: usize, build: F) -> Result<Vec<T>, String>
+where
+    T: Send,
+    F: Fn(usize) -> Result<T, String> + Sync,
+{
+    let build = &build;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|worker| scope.spawn(move || build(worker)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| "A staging worker panicked".to_string())?
+            })
+            .collect()
+    })
+}
+
 impl<'a> PlanExecution<'a> {
     fn prepare(
         rustc: &'a Path,
@@ -1373,16 +1472,15 @@ impl<'a> PlanExecution<'a> {
             .map_err(|e| format!("Failed to read current directory: {}", e))?;
         let workspace = test_workspace(&cwd);
         let runfiles_source = runfiles_source(&cwd)?;
-        let mut stages = Vec::with_capacity(workers.max(1));
-        for worker in 0..workers.max(1) {
-            stages.push(Stage::create(
+        let stages = build_per_worker(workers.max(1), |worker| {
+            Stage::create(
                 &stage_root.join(format!("worker{}", worker)),
                 plan,
                 &cwd,
                 &runfiles_source,
                 &workspace,
-            )?);
-        }
+            )
+        })?;
 
         let mut node_params = Vec::with_capacity(plan.rebuild_order.len());
         let mut node_envs = Vec::with_capacity(plan.rebuild_order.len());
@@ -2369,6 +2467,7 @@ fn run() -> i32 {
         mutants_config.as_deref(),
         &filters,
         &subprocess_env,
+        args.jobs,
     ) {
         Ok(mutants) => mutants,
         Err(e) => {
@@ -2413,13 +2512,10 @@ fn run() -> i32 {
             workers,
         )));
     } else {
-        let mut trees = Vec::with_capacity(workers);
-        for worker in 0..workers {
-            trees.push(bail!(SourceTree::create(
-                &scratch_root.0.join(format!("tree{}", worker)),
-                &input_paths,
-            )));
-        }
+        let trees = bail!(build_per_worker(workers, |worker| SourceTree::create(
+            &scratch_root.0.join(format!("tree{}", worker)),
+            &input_paths,
+        )));
         crate_execution = Some(CrateExecution {
             rustc: &args.rustc,
             params: &params,

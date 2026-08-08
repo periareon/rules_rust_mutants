@@ -624,6 +624,15 @@ impl Stage {
 
     /// One complete symlink mirror per directory holding a rebuilt artifact.
     fn build_overlays(&mut self, plan: &Plan, cwd: &Path) -> Result<(), String> {
+        // One overlay directory can contain another: a `rust_test` binary lives
+        // in `pkg/test-<hash>/` while the rlibs it links against live in `pkg/`.
+        // Mirroring `pkg` entry by entry would put a *symlink* at
+        // `pkg/test-<hash>`, and the inner overlay's own links would then
+        // resolve through it and land in the real artifact directory instead of
+        // in the overlay -- which is not an overlay at all, and which two
+        // workers staging at once race each other to write.
+        let nested: HashSet<&str> = plan.overlay_dirs.iter().map(String::as_str).collect();
+
         for dir in &plan.overlay_dirs {
             let original = cwd.join(dir);
             let staged = self.overlay.join(dir);
@@ -649,6 +658,12 @@ impl Stage {
                 };
                 match self.externs.get(&key) {
                     Some(rebuilt) => link(rebuilt, &staged.join(&name))?,
+                    // An overlay of its own, filled in by its own pass.
+                    None if nested.contains(key.as_str()) => {
+                        fs::create_dir_all(staged.join(&name)).map_err(|e| {
+                            format!("Failed to create nested overlay {}: {}", key, e)
+                        })?;
+                    }
                     None => link(&original.join(&name), &staged.join(&name))?,
                 }
             }
