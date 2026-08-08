@@ -251,6 +251,25 @@ three now fail, and say which one it was.
 
 ### Fixed
 
+- **Any crate with a proc-macro dependency failed analysis.** A proc-macro is
+  built for the exec platform and its dependencies come along, so a library
+  both it and the mutated crate use — `unicode-ident` under `serde_derive` and
+  `serde`, to take the usual one — reached the plan twice: two artifacts, one
+  runfiles path. The rule rejected that outright, across the whole reachable
+  graph, with `contains two different artifacts with the same runfiles path`.
+
+  The two copies are not in conflict. Only the target-platform one is ever
+  rebuilt; the exec-platform one is consumed exactly as Bazel built it, and its
+  artifact never reaches runfiles at all, because a proc-macro arrives at its
+  consumers as a self-contained `.so` rather than through its own rlibs. The
+  check now covers the nodes that are actually rebuilt, which are the only ones
+  this rule assigns a runfiles destination to.
+
+  What remains rejected — with a message that says so — is the case where the
+  *mutated* crate is itself compiled for both platforms, since both copies then
+  land in the rebuild set with one destination between them, and rebuilding the
+  exec copy would feed the mutation into what the proc-macro generates.
+
 - **`use_libtest_harness` was read from the mutation target, not the crate.**
   Same shape as the `crate_features` defect below, one attribute over: a
   `crate = rust_test(use_libtest_harness = False)` was compiled with `--test`,

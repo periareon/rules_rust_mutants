@@ -4,6 +4,7 @@ load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//:defs.bzl", "rust_mutation_test")
 load(
     ":analysis_tests.bzl",
+    "crate_split_across_configurations_test",
     "diff_scoped_baseline_test",
     "unreachable_test_target_test",
 )
@@ -757,6 +758,64 @@ rust_mutation_test(
     allow_survivors = True,
     crate = ":proc_macro_cfg_example",
     rustc_flags = ["--cfg=mutation_proc_macro_enabled"],
+)
+
+# The same library reached in two configurations. `proc_macro_shared_dep_macro`
+# runs at build time, so its copy of `:proc_macro_shared_dep_shared` is built
+# for the exec platform, while the mutated crate links the target-platform copy.
+# Both artifacts have the same runfiles path and only one of them is ever
+# rebuilt, which is the shape that used to abort analysis.
+rust_library(
+    name = "proc_macro_shared_dep_shared",
+    srcs = ["proc_macro_shared_dep/shared.rs"],
+    edition = "2021",
+    lint_config = ":mutation_fixture_lints",
+)
+
+rust_proc_macro(
+    name = "proc_macro_shared_dep_macro",
+    srcs = ["proc_macro_shared_dep/macro.rs"],
+    edition = "2021",
+    lint_config = ":mutation_fixture_lints",
+    deps = [":proc_macro_shared_dep_shared"],
+)
+
+rust_library(
+    name = "proc_macro_shared_dep_example",
+    srcs = ["proc_macro_shared_dep/user.rs"],
+    edition = "2021",
+    lint_config = ":mutation_fixture_lints",
+    proc_macro_deps = [":proc_macro_shared_dep_macro"],
+    deps = [":proc_macro_shared_dep_shared"],
+)
+
+rust_mutation_test(
+    name = "proc_macro_shared_dep_example_mutation_test",
+    size = "small",
+    crate = ":proc_macro_shared_dep_example",
+)
+
+rust_test(
+    name = "proc_macro_shared_dep_example_test",
+    crate = ":proc_macro_shared_dep_example",
+    lint_config = ":mutation_fixture_lints",
+)
+
+# Mutating the shared library itself, which the source-sharing rule pulls into
+# the rebuild set in *both* configurations. The two rebuilds have one runfiles
+# path between them, and rebuilding the exec-configuration copy would feed the
+# mutation into what the proc-macro generates as well.
+rust_mutation_test(
+    name = "crate_split_across_configurations_subject",
+    crate = ":proc_macro_shared_dep_shared",
+    tags = ["manual"],
+    test_targets = [":proc_macro_shared_dep_example_test"],
+)
+
+crate_split_across_configurations_test(
+    name = "crate_split_across_configurations_test",
+    size = "small",
+    target_under_test = ":crate_split_across_configurations_subject",
 )
 
 rust_mutation_test(

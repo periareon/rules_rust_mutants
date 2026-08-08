@@ -135,6 +135,62 @@ def _check_rebuild_set_is_supported(ctx, rebuild_order):
                  "the original artifact.").format(ctx.label, node.label),
             )
 
+def _check_rebuilt_artifacts_have_distinct_destinations(ctx, rebuild_order):
+    """Every rebuilt artifact needs a runfiles path of its own.
+
+    The runner substitutes a rebuilt node by writing a symlink at the node's
+    `output_rlocation_path`. Two nodes claiming the same path would leave one
+    symlink for two artifacts, so whichever the runner wrote last would be
+    linked into both consumers and one crate's mutation would silently never
+    reach the test.
+
+    Scoped to the rebuild set, and deliberately not to the whole graph. Node
+    identity is the *configured* output path, so a crate reachable in both the
+    exec and target configurations is always two nodes sharing one runfiles
+    path. That is the ordinary shape of a proc-macro whose dependencies the
+    mutated crate also uses -- `serde_derive` and `serde` over the same
+    `unicode-ident`, say -- and it is harmless: only the target-configuration
+    copy is reverse-reachable from the mutated crate, the exec-configuration
+    one is consumed exactly as Bazel built it, and its artifact is not staged
+    at all, because a proc-macro reaches its consumers as a self-contained
+    `.so` rather than through its own rlibs. Rejecting the whole graph turned
+    every crate with a proc-macro dependency into an analysis error.
+
+    What is left is the case where *both* copies are rebuilt, which happens
+    when the mutated crate is itself compiled into the exec configuration: the
+    source-sharing rule in `compute_rebuild_set` claims the exec-configuration
+    copy too. There is no correct plan to emit there. The two artifacts have
+    one destination, so one substitution overwrites the other, and if the exec
+    copy feeds a proc-macro then rebuilding it applies the mutation to what the
+    macro *generates* as well -- moving both sides of any assertion that
+    compares them, and scoring the mutant MISSED.
+
+    `output_path` -- the key the rebuild directory and `--extern=` matching use
+    -- is the same file's path under a different prefix, so checking the
+    runfiles destination covers it too.
+    """
+    seen = {}
+    for node in rebuild_order:
+        previous = seen.get(node.output_rlocation_path)
+        if previous and previous != node.key:
+            fail(
+                ("{} has to rebuild two copies of the same crate -- {} and {} -- " +
+                 "which are built in different configurations but share the one " +
+                 "runfiles path {}. The second substitution would overwrite the " +
+                 "first, so one copy would be linked against an artifact it did " +
+                 "not ask for. This means the mutated crate is also compiled for " +
+                 "the exec platform, usually as a dependency of a proc-macro the " +
+                 "build runs. Mutate a crate the exec platform does not build, " +
+                 "or split the part the proc-macro needs into a crate of its " +
+                 "own.").format(
+                    ctx.label,
+                    previous,
+                    node.key,
+                    node.output_rlocation_path,
+                ),
+            )
+        seen[node.output_rlocation_path] = node.key
+
 def _check_test_targets_reach_the_crate(ctx, rebuild_order):
     """Every listed target must be affected by the mutation.
 
@@ -235,28 +291,11 @@ def _emit_plan(ctx, model):
     for node in nodes:
         by_key[node.key] = node
 
-    # Two files sharing a short_path come from different configurations, and
-    # ctx.runfiles would silently keep only one of them, compiling the wrong
-    # artifact. Surface it here instead.
-    seen_short_paths = {}
-    for node in nodes:
-        if node.output_path in seen_short_paths and seen_short_paths[node.output_path] != node.key:
-            fail(
-                ("Mutation plan for {} contains two different artifacts with the same " +
-                 "runfiles path {}: {} and {}. This usually means the same crate is " +
-                 "reachable in two configurations.").format(
-                    ctx.label,
-                    node.output_path,
-                    seen_short_paths[node.output_path],
-                    node.key,
-                ),
-            )
-        seen_short_paths[node.output_path] = node.key
-
     mutated_srcs = {src.short_path: True for src in model.crate.srcs.to_list()}
     rebuild_order = (
         compute_rebuild_set(nodes, mutated_key, mutated_srcs) if mutated_key in by_key else []
     )
+    _check_rebuilt_artifacts_have_distinct_destinations(ctx, rebuild_order)
 
     # Each directory holding a replaced artifact needs an overlay: a complete
     # symlink mirror of the original with the rebuilt artifacts substituted in.
@@ -402,9 +441,8 @@ def _rust_mutation_test_impl(ctx, api):
     #
     # The compile closure goes in as a depset rather than a list: it is the
     # largest thing this rule touches, and flattening it here to deduplicate
-    # would also collapse two artifacts that share a `short_path` but come from
-    # different configurations -- silently keeping whichever came first, which
-    # is the same hazard `_emit_plan` refuses to accept for plan nodes.
+    # would cost an analysis-time traversal of the whole dependency graph for
+    # every mutation test in the build.
     direct_files = [
         args_file,
         plan_file,

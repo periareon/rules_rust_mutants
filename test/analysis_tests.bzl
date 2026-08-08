@@ -19,6 +19,16 @@ unreachable_test_target_test = analysistest.make(
     expect_failure = True,
 )
 
+def _crate_split_across_configurations_impl(ctx):
+    env = analysistest.begin(ctx)
+    asserts.expect_failure(env, "has to rebuild two copies of the same crate")
+    return analysistest.end(env)
+
+crate_split_across_configurations_test = analysistest.make(
+    _crate_split_across_configurations_impl,
+    expect_failure = True,
+)
+
 def _diff_scoped_baseline_impl(ctx):
     env = analysistest.begin(ctx)
     asserts.expect_failure(env, "sets both `expected_survivors` and `in_diff`")
