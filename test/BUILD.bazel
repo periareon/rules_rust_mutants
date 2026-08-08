@@ -1024,6 +1024,18 @@ rust_mutation_test(
     expected_survivors = "expected_survivors.txt",
 )
 
+# The same baseline named by a package-qualified label rather than a bare
+# filename. `.update` has to resolve the label: trimming a leading colon off
+# `//test:expected_survivors.txt` and joining the package onto what is left
+# produces a path no file has, and the update writes there.
+rust_mutation_test(
+    name = "qualified_expected_survivors_mutation_test",
+    size = "small",
+    crate = ":survivor_example",
+    expected_survivors = "//test:expected_survivors.txt",
+    tags = ["manual"],
+)
+
 # The same crate against a baseline that is deliberately wrong in both
 # directions, so the failure message can be checked.
 rust_mutation_test(
@@ -1040,6 +1052,7 @@ sh_test(
     srcs = ["expected_survivors_support_test.sh"],
     data = [
         ":expected_survivors_mutation_test",
+        ":qualified_expected_survivors_mutation_test.update",
         ":stale_expected_survivors_mutation_test",
     ],
 )

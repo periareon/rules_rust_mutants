@@ -103,6 +103,40 @@ fn open_log(log_path: &Path) -> Result<File, String> {
         .map_err(|e| format!("Failed to open log {}: {}", log_path.display(), e))
 }
 
+/// A child that takes its whole process group down with it.
+///
+/// Dropping a `std::process::Child` does not kill it, and the wait loop has
+/// paths that leave without reaping: `try_wait` returning an error is the
+/// obvious one. Whatever the mutant spawned would then keep running for the
+/// rest of the campaign -- holding the scenario log open, burning a core, and
+/// in the case a timeout is meant to catch, looping forever.
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        // Only the paths that failed reach here with a live child; a scenario
+        // that ended normally has already reaped it.
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = signal_group(&self.0, Signal::SIGKILL);
+            let _ = self.0.wait();
+        }
+    }
+}
+
+impl std::ops::Deref for ChildGuard {
+    type Target = std::process::Child;
+
+    fn deref(&self) -> &std::process::Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ChildGuard {
+    fn deref_mut(&mut self) -> &mut std::process::Child {
+        &mut self.0
+    }
+}
+
 /// Sleep for the current backoff interval, then lengthen it.
 fn back_off(interval: &mut Duration) {
     sleep(*interval);
@@ -154,9 +188,11 @@ pub fn run_with_timeout(
         .stdout(log)
         .stderr(log_err);
 
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("Failed to spawn subprocess: {}", e))?;
+    let mut child = ChildGuard(
+        command
+            .spawn()
+            .map_err(|e| format!("Failed to spawn subprocess: {}", e))?,
+    );
     let start = Instant::now();
     // Reset per spawn: a scenario runs many short children, and each of them
     // deserves the short first wait.

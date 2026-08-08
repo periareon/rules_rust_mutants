@@ -1164,9 +1164,20 @@ struct CampaignOutput {
 ///
 /// Derived from what the baseline actually cost, since that is the best
 /// available estimate of one scenario.
-fn scenario_reserve(baseline: &ScenarioOutcome) -> Duration {
+///
+/// The baseline ran alone, though, so what it measured is a scenario with the
+/// whole machine to itself. Under `jobs` there is one scenario per worker in
+/// flight, and once the workers outnumber the cores they slow each other down
+/// roughly in proportion -- so the last scenario claimed finishes later than
+/// the baseline suggests. Overshooting means Bazel SIGKILLs the run, which
+/// produces no report at all: exactly what the margin exists to prevent.
+fn scenario_reserve(baseline: &ScenarioOutcome, workers: usize) -> Duration {
     let baseline_total: Duration = baseline.phase_results.iter().map(|pr| pr.duration).sum();
-    baseline_total.mul_f64(1.5) + Duration::from_secs(5)
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let contention = (workers.max(1) as f64 / cores as f64).max(1.0);
+    baseline_total.mul_f64(1.5 * contention) + Duration::from_secs(5)
 }
 
 /// Where one worker leaves the outcome of one mutant, or the error that
@@ -1210,7 +1221,8 @@ tests are not `#[test]` functions and it needs `use_libtest_harness = False`."
         total_phase_duration(&baseline, Phase::Test),
         timeout_options,
     );
-    let reserve = scenario_reserve(&baseline);
+    let workers = jobs.max(1).min(mutants.len().max(1));
+    let reserve = scenario_reserve(&baseline, workers);
 
     // Results are kept in one slot per mutant rather than pushed as they
     // finish, so the report reads in mutant order however the work was
@@ -1219,7 +1231,6 @@ tests are not `#[test]` functions and it needs `use_libtest_harness = False`."
     let slots: Vec<ScenarioSlot> = mutants.iter().map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
-    let workers = jobs.max(1).min(mutants.len().max(1));
 
     std::thread::scope(|scope| {
         for worker in 0..workers {

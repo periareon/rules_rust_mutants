@@ -879,15 +879,35 @@ def rust_mutation_test(name, expected_survivors = None, **kwargs):
     )
 
     if expected_survivors:
+        # Resolved as a label rather than string-trimmed: `expected_survivors`
+        # can be spelled `:x`, `x`, `//pkg:x` or `//pkg:sub/x`, and only the
+        # first of those survives `lstrip(":")` -- `//pkg:x` would come out as
+        # `<this package>///pkg:x` and the update would write a file nobody
+        # asked for.
+        source_label = native.package_relative_label(expected_survivors)
+        if source_label.workspace_name:
+            fail(
+                ("{}'s `expected_survivors` is {}, which is in another repository. " +
+                 "`{}.update` rewrites the file in your workspace, and there is no " +
+                 "path in it that names a file in {}.").format(
+                    name,
+                    expected_survivors,
+                    name,
+                    source_label.workspace_name,
+                ),
+            )
+
         _expected_survivors_update(
             name = name + ".update",
             mutation_test = name,
             # The mutation test is a test rule and therefore testonly; this
             # target exists only to run it.
             testonly = True,
-            source = "{}/{}".format(
-                native.package_name(),
-                expected_survivors.lstrip(":"),
-            ) if native.package_name() else expected_survivors.lstrip(":"),
-            tags = kwargs.get("tags", []) + ["manual"],
+            source = "{}/{}".format(source_label.package, source_label.name) if source_label.package else source_label.name,
+            # A fresh list rather than the caller's: `+` on a list attribute
+            # read out of `kwargs` is fine, but reading it twice is not, and
+            # `kwargs.get("tags", [])` returns the caller's own list when it is
+            # the value that was passed.
+            tags = list(kwargs.get("tags") or []) + ["manual"],
+            visibility = kwargs.get("visibility"),
         )

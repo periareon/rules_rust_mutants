@@ -156,4 +156,19 @@ if [[ -e "${update_out}" ]]; then
   exit 1
 fi
 
+# `expected_survivors` can be spelled with a package. The `.update` target it
+# generates has to resolve that as a label: the old spelling trimmed a leading
+# colon and joined the package onto whatever was left, so `//test:x.txt` became
+# `test///test:x.txt` and the update wrote a file nobody asked for.
+qualified_update="test/qualified_expected_survivors_mutation_test.update.sh"
+if [[ ! -f "${qualified_update}" ]]; then
+  echo "Expected the generated update script at ${qualified_update}."
+  exit 1
+fi
+if ! grep -q 'BUILD_WORKSPACE_DIRECTORY}/test/expected_survivors.txt' "${qualified_update}"; then
+  echo "A package-qualified expected_survivors must resolve to its real path."
+  grep 'BUILD_WORKSPACE_DIRECTORY' "${qualified_update}"
+  exit 1
+fi
+
 echo "The baseline gates in both directions and points at its update target."
