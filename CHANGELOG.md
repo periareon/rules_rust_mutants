@@ -42,6 +42,11 @@ the output for `SURVIVED` needs updating.
 
 ### Added
 
+- **`rules_rs` compatibility.** `rust_mutation_test(ruleset = "rules_rs")`
+  now reads `CrateInfo`, reconstructs rustc arguments and resolves the Rust
+  toolchain from the patched `rules_rust` repository used by `rules_rs`.
+  Existing `rules_rust` targets remain the default.
+
 - **`test_targets`** runs arbitrary Bazel test targets against each mutant,
   instead of the synthesized test binary built from the crate's own inline
   `#[cfg(test)]` tests. Integration tests in a separate `rust_test`, and

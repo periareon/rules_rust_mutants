@@ -14,31 +14,6 @@ them off `ctx`. `rules_rust`'s own `clippy.bzl` calls `collect_deps` /
 `collect_inputs`' docstring documents the aspect case.
 """
 
-# buildifier: disable=bzl-visibility
-load("@rules_rust//rust/private:common.bzl", "rust_common")
-
-# buildifier: disable=bzl-visibility
-load("@rules_rust//rust/private:providers.bzl", "LintsInfo")
-
-# buildifier: disable=bzl-visibility
-load("@rules_rust//rust/private:rust.bzl", "get_rust_test_flags")
-
-# buildifier: disable=bzl-visibility
-load(
-    "@rules_rust//rust/private:rustc.bzl",
-    "collect_deps",
-    "collect_inputs",
-    "construct_arguments",
-)
-
-# buildifier: disable=bzl-visibility
-load(
-    "@rules_rust//rust/private:utils.bzl",
-    "determine_output_hash",
-    "find_cc_toolchain",
-    "find_toolchain",
-)
-
 # Crate types for which rules_rust computes an output hash and therefore emits
 # `-Cmetadata`/`-Cextra-filename`. See `_rust_library_common` in rust.bzl.
 _HASHED_CRATE_TYPES = [
@@ -112,6 +87,7 @@ def with_fields(base, overrides):
     Returns:
         struct: `base` with `overrides` applied.
     """
+
     # Deliberately reflective rather than an allowlist. `construct_arguments`
     # reads `RUSTC_ATTRS` plus a handful of crate-level attributes off whatever
     # struct it is handed, and which ones those are is rules_rust's business and
@@ -228,7 +204,7 @@ def path_list_args(ctx, files):
 
     Args:
         ctx (ctx): The rule or aspect context.
-        files (depset[File]|list[File]): The files to name.
+        files: A depset or list of `File` objects to name.
 
     Returns:
         Args: Ready to hand to `ctx.actions.write`.
@@ -238,7 +214,7 @@ def path_list_args(ctx, files):
     args.add_all(files, map_each = short_path, uniquify = True)
     return args
 
-def resolve_crate_info(target):
+def resolve_crate_info(target, api):
     """Resolve `CrateInfo` from a Rust target.
 
     `rust_test` provides `CrateInfo`; only `staticlib`/`cdylib` targets provide
@@ -246,17 +222,18 @@ def resolve_crate_info(target):
 
     Args:
         target (Target): The target to resolve.
+        api (struct): The rules_rust API adapter that owns the provider.
 
     Returns:
         CrateInfo: The crate info, or None when the target is not a Rust crate.
     """
-    if rust_common.crate_info in target:
-        return target[rust_common.crate_info]
-    if rust_common.test_crate_info in target:
-        return target[rust_common.test_crate_info].crate
+    if api.rust_common.crate_info in target:
+        return target[api.rust_common.crate_info]
+    if api.rust_common.test_crate_info in target:
+        return target[api.rust_common.test_crate_info].crate
     return None
 
-def lint_flags_and_files(target):
+def lint_flags_and_files(target, api):
     """Extract rustc lint flags contributed by a crate's `lint_config`.
 
     `rust_library` forwards its `lint_config`'s `LintsInfo` to dependents, which
@@ -269,13 +246,14 @@ def lint_flags_and_files(target):
 
     Args:
         target (Target): The crate under test.
+        api (struct): The rules_rust API adapter that owns the provider.
 
     Returns:
         tuple: (list[str] rustc flags, list[File] flag files)
     """
-    if LintsInfo not in target:
+    if api.lints_info not in target:
         return [], []
-    lints = target[LintsInfo]
+    lints = target[api.lints_info]
     return list(lints.rustc_lint_flags), list(lints.rustc_lint_files)
 
 def uses_cc_common_link(rule_attr, toolchain):
@@ -303,7 +281,7 @@ def uses_cc_common_link(rule_attr, toolchain):
         return False
     return bool(getattr(toolchain, "_experimental_use_cc_common_link", False))
 
-def build_mutation_test_crate(ctx, crate, toolchain, label):
+def build_mutation_test_crate(ctx, crate, toolchain, label, api):
     """Create a test-mode `CrateInfo` used only for canonical arg generation.
 
     This mirrors the crate-level `rust_test(crate = ...)` shape closely enough
@@ -316,11 +294,12 @@ def build_mutation_test_crate(ctx, crate, toolchain, label):
         crate (CrateInfo): The crate under test.
         toolchain (rust_toolchain): The resolved Rust toolchain.
         label (Label): The label owning the generated files.
+        api (struct): The rules_rust API adapter for this crate.
 
     Returns:
         CrateInfo: A synthetic test crate.
     """
-    output_hash = determine_output_hash(crate.root, label)
+    output_hash = api.determine_output_hash(crate.root, label)
     placeholder_output = ctx.actions.declare_file(
         "mutation-{hash}/{name}{ext}".format(
             hash = output_hash,
@@ -333,7 +312,7 @@ def build_mutation_test_crate(ctx, crate, toolchain, label):
     # Materialize a file so Bazel never sees an unresolved declared artifact.
     ctx.actions.write(placeholder_output, "")
 
-    return rust_common.create_crate_info(
+    return api.rust_common.create_crate_info(
         name = crate.name,
         type = "bin",
         root = crate.root,
@@ -354,7 +333,7 @@ def build_mutation_test_crate(ctx, crate, toolchain, label):
         cfgs = getattr(crate, "cfgs", []),
     )
 
-def emit_rustc_params_file(ctx, name, rustc_flags, build_flags_files, compile_inputs, root_files, args_writer):
+def emit_rustc_params_file(ctx, name, rustc_flags, build_flags_files, compile_inputs, root_files, args_writer, api):
     """Materialize canonical rustc flags into a runtime-ready params file.
 
     The writer action expands Bazel-generated parameter files and appends
@@ -371,6 +350,7 @@ def emit_rustc_params_file(ctx, name, rustc_flags, build_flags_files, compile_in
         root_files (list[File]): Further files contributing a root, e.g. the
             toolchain binaries.
         args_writer (FilesToRunProvider): The params writer executable.
+        api (struct): The rules_rust API adapter for the action toolchain.
 
     Returns:
         File: The generated params file.
@@ -412,13 +392,14 @@ def emit_rustc_params_file(ctx, name, rustc_flags, build_flags_files, compile_in
         arguments = [writer_args, rustc_flags],
         mnemonic = "RustMutationWriteParams",
         progress_message = "Generating mutation rustc params for %{label}",
-        toolchain = "@rules_rust//rust:toolchain_type",
+        toolchain = api.toolchain_type,
     )
 
     return params_file
 
 def compile_model(
         ctx,
+        api,
         rule_attr,
         rule_file,
         rule_files,
@@ -432,6 +413,7 @@ def compile_model(
 
     Args:
         ctx (ctx): The rule or aspect context.
+        api (struct): The rules_rust API adapter for this crate.
         rule_attr (struct): The underlying rule's attributes (`ctx.attr` from a
             rule, `ctx.rule.attr` from an aspect).
         rule_file (struct): The underlying rule's single-file attributes.
@@ -451,9 +433,9 @@ def compile_model(
     """
     label = label or ctx.label
     name = name or label.name
-    toolchain = find_toolchain(ctx)
+    toolchain = api.find_toolchain(ctx)
 
-    crate = resolve_crate_info(crate_target)
+    crate = resolve_crate_info(crate_target, api)
     if not crate:
         fail("Target {} does not provide CrateInfo".format(crate_target.label))
 
@@ -482,13 +464,19 @@ def compile_model(
             "data": list(crate_attrs.data_files),
         })
 
-    mutation_test_crate = build_mutation_test_crate(ctx, crate, toolchain, label)
-    dep_info, build_info, linkstamps = collect_deps(
+    mutation_test_crate = build_mutation_test_crate(ctx, crate, toolchain, label, api)
+    dep_info, build_info, linkstamps = api.collect_deps(
         deps = mutation_test_crate.deps.to_list(),
         proc_macro_deps = mutation_test_crate.proc_macro_deps.to_list(),
         aliases = mutation_test_crate.aliases,
     )
-    cc_toolchain, feature_configuration = find_cc_toolchain(ctx)
+    cc_toolchain, feature_configuration = api.find_cc_toolchain(ctx)
+    runtime_libs = api.runtime_libs(
+        ctx,
+        cc_toolchain,
+        feature_configuration,
+        mutation_test_crate.type,
+    )
 
     # `--test` unless the crate opted out of the libtest harness, in which case
     # rules_rust compiles with `--cfg test` instead. Read off `compile_attr`, so
@@ -496,13 +484,13 @@ def compile_model(
     # `--test` given to a crate with its own `main` produces a binary with no
     # entry point, and one compiled from a crate whose tests are not `#[test]`
     # runs nothing at all and scores every mutant MISSED.
-    rust_flags = list(extra_rust_flags or []) + get_rust_test_flags(compile_attr)
+    rust_flags = list(extra_rust_flags or []) + api.get_rust_test_flags(compile_attr)
 
     # The crate's own `lint_config`, which reaches us through `LintsInfo`.
-    lint_rust_flags, lint_files = lint_flags_and_files(crate_target)
+    lint_rust_flags, lint_files = lint_flags_and_files(crate_target, api)
     rust_flags = rust_flags + lint_rust_flags
 
-    compile_inputs, out_dir, build_env_files, build_flags_files, linkstamp_outs, ambiguous_libs = collect_inputs(
+    compile_inputs, out_dir, build_env_files, build_flags_files, linkstamp_outs, ambiguous_libs = api.collect_inputs(
         ctx = ctx,
         file = rule_file,
         files = compile_files,
@@ -514,27 +502,30 @@ def compile_model(
         dep_info = dep_info,
         build_info = build_info,
         lint_files = lint_files,
+        runtime_libs = runtime_libs,
     )
 
-    rustc_args, rustc_env = construct_arguments(
+    rustc_args, rustc_env = api.construct_arguments(
         ctx = ctx,
         attr = compile_attr,
         file = rule_file,
         toolchain = toolchain,
         tool_path = toolchain.rustc.path,
+        tool_file = toolchain.rustc,
         cc_toolchain = cc_toolchain,
         feature_configuration = feature_configuration,
         crate_info = mutation_test_crate,
         dep_info = dep_info,
         linkstamp_outs = linkstamp_outs,
         ambiguous_libs = ambiguous_libs,
-        output_hash = determine_output_hash(mutation_test_crate.root, label),
+        output_hash = api.determine_output_hash(mutation_test_crate.root, label),
         rust_flags = rust_flags,
         out_dir = out_dir,
         build_env_files = build_env_files,
         build_flags_files = build_flags_files,
         emit = ["link"],
         skip_expanding_rustc_env = True,
+        runtime_libs = runtime_libs,
     )
 
     all_src_files = mutation_test_crate.srcs.to_list()
@@ -577,6 +568,7 @@ def compile_model(
         compile_inputs,
         [toolchain.rustc, toolchain.cargo],
         args_writer,
+        api,
     )
 
     return struct(
@@ -592,7 +584,7 @@ def compile_model(
         compile_inputs = compile_inputs,
     )
 
-def node_compile_model(ctx, rule_attr, rule_file, rule_files, target, crate, args_writer):
+def node_compile_model(ctx, rule_attr, rule_file, rule_files, target, crate, args_writer, api):
     """Reconstruct the rustc invocation for one dependency node.
 
     Unlike `compile_model`, this rebuilds the crate *as itself* — an rlib stays
@@ -616,21 +608,28 @@ def node_compile_model(ctx, rule_attr, rule_file, rule_files, target, crate, arg
         target (Target): The node's target.
         crate (CrateInfo): The node's own crate info.
         args_writer (FilesToRunProvider): The params writer executable.
+        api (struct): The rules_rust API adapter for this crate.
 
     Returns:
         struct: The generated params file and its compile inputs.
     """
-    toolchain = find_toolchain(ctx)
+    toolchain = api.find_toolchain(ctx)
     name = "{}.mutation_node".format(target.label.name)
 
-    dep_info, build_info, linkstamps = collect_deps(
+    dep_info, build_info, linkstamps = api.collect_deps(
         deps = crate.deps.to_list(),
         proc_macro_deps = crate.proc_macro_deps.to_list(),
         aliases = crate.aliases,
     )
-    cc_toolchain, feature_configuration = find_cc_toolchain(ctx)
+    cc_toolchain, feature_configuration = api.find_cc_toolchain(ctx)
+    runtime_libs = api.runtime_libs(
+        ctx,
+        cc_toolchain,
+        feature_configuration,
+        crate.type,
+    )
 
-    lint_rust_flags, lint_files = lint_flags_and_files(target)
+    lint_rust_flags, lint_files = lint_flags_and_files(target, api)
 
     # A `rust_test` node is compiled with `--test` (or `--cfg test`) by
     # rules_rust, and those flags come from the rule's own `rust_flags`, not
@@ -639,9 +638,9 @@ def node_compile_model(ctx, rule_attr, rule_file, rule_files, target, crate, arg
     # and every mutant is scored MISSED.
     rust_flags = lint_rust_flags
     if crate.is_test:
-        rust_flags = get_rust_test_flags(rule_attr) + rust_flags
+        rust_flags = api.get_rust_test_flags(rule_attr) + rust_flags
 
-    compile_inputs, out_dir, build_env_files, build_flags_files, linkstamp_outs, ambiguous_libs = collect_inputs(
+    compile_inputs, out_dir, build_env_files, build_flags_files, linkstamp_outs, ambiguous_libs = api.collect_inputs(
         ctx = ctx,
         file = rule_file,
         files = rule_files,
@@ -653,6 +652,7 @@ def node_compile_model(ctx, rule_attr, rule_file, rule_files, target, crate, arg
         dep_info = dep_info,
         build_info = build_info,
         lint_files = lint_files,
+        runtime_libs = runtime_libs,
     )
 
     # rules_rust computes an output hash only for intermediate library
@@ -663,7 +663,7 @@ def node_compile_model(ctx, rule_attr, rule_file, rule_files, target, crate, arg
     # artifact out from under its dependents.
     output_hash = None
     if crate.type in _HASHED_CRATE_TYPES:
-        output_hash = determine_output_hash(crate.root, target.label)
+        output_hash = api.determine_output_hash(crate.root, target.label)
         if output_hash not in crate.output.basename:
             fail(
                 ("Recomputed output hash {} for {} does not appear in its artifact " +
@@ -675,12 +675,13 @@ def node_compile_model(ctx, rule_attr, rule_file, rule_files, target, crate, arg
                 ),
             )
 
-    rustc_args, rustc_env = construct_arguments(
+    rustc_args, rustc_env = api.construct_arguments(
         ctx = ctx,
         attr = rule_attr,
         file = rule_file,
         toolchain = toolchain,
         tool_path = toolchain.rustc.path,
+        tool_file = toolchain.rustc,
         cc_toolchain = cc_toolchain,
         feature_configuration = feature_configuration,
         crate_info = crate,
@@ -694,6 +695,7 @@ def node_compile_model(ctx, rule_attr, rule_file, rule_files, target, crate, arg
         build_flags_files = build_flags_files,
         emit = ["link"],
         skip_expanding_rustc_env = True,
+        runtime_libs = runtime_libs,
     )
 
     all_src_files = crate.srcs.to_list()
@@ -726,6 +728,7 @@ def node_compile_model(ctx, rule_attr, rule_file, rule_files, target, crate, arg
         compile_inputs,
         [toolchain.rustc, toolchain.cargo],
         args_writer,
+        api,
     )
 
     return struct(

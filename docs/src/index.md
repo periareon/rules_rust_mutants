@@ -73,6 +73,11 @@ rust_mutation_test(
 )
 ```
 
+For `rules_rs`, load the crate rule from `@rules_rs` and add
+`ruleset = "rules_rs"` to `rust_mutation_test`. The selector is necessary
+because Bazel providers and toolchains from the upstream and patched
+`rules_rust` repositories have distinct identities.
+
 ```bash
 bazel test //:my_lib_mutation_test --test_output=all
 ```

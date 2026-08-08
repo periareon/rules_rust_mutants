@@ -8,8 +8,6 @@ The compile-model construction lives in `mutation_compile.bzl`, shared with the
 aspect that walks the dependency graph.
 """
 
-# buildifier: disable=bzl-visibility
-load("@rules_rust//rust/private:rust.bzl", "RUSTC_ATTRS")
 load(
     ":mutation_compile.bzl",
     "compile_model",
@@ -21,7 +19,9 @@ load(
     "MutationCompilePlanInfo",
     "compute_rebuild_set",
     "mutation_plan_aspect",
+    "rules_rs_mutation_plan_aspect",
 )
+load(":rust_apis.bzl", "RULES_RS_API", "RULES_RUST_API")
 
 # Values accepted by the `fail_on` attribute. The first six match
 # cargo-mutants' `SummaryOutcome` variants; `not_run` is ours, since a mutant
@@ -305,11 +305,12 @@ def _emit_plan(ctx, model):
     ctx.actions.write(plan_file, json.encode_indent(plan, indent = "  "))
     return plan_file, rebuild_order
 
-def _rust_mutation_test_impl(ctx):
+def _rust_mutation_test_impl(ctx, api):
     """Implementation of the rust_mutation_test rule."""
     crate_plan = ctx.attr.crate[MutationCompilePlanInfo]
     model = compile_model(
         ctx = ctx,
+        api = api,
         rule_attr = ctx.attr,
         rule_file = ctx.file,
         rule_files = ctx.files,
@@ -462,9 +463,16 @@ def _rust_mutation_test_impl(ctx):
         }),
     ]
 
-_rust_mutation_test = rule(
-    implementation = _rust_mutation_test_impl,
-    doc = """\
+def _rules_rust_mutation_test_impl(ctx):
+    return _rust_mutation_test_impl(ctx, RULES_RUST_API)
+
+def _rules_rs_mutation_test_impl(ctx):
+    return _rust_mutation_test_impl(ctx, RULES_RS_API)
+
+def _rust_mutation_test_rule(implementation, api, plan_aspect):
+    return rule(
+        implementation = implementation,
+        doc = """\
 Mutation testing for a Rust library crate.
 
 `rust_mutation_test`:
@@ -505,289 +513,301 @@ rust_mutation_test(
 
 Run with: `bazel test //:my_lib_mutation_test --test_output=all`
 """,
-    attrs = {
-        "allow_survivors": attr.bool(
-            default = False,
-            doc = "Deprecated: use `fail_on` instead. If True, removes `\"missed\"` from " +
-                  "`fail_on`, so surviving mutants are reported but do not fail the test. " +
-                  "Starlark cannot distinguish an unset `fail_on` from one set to its " +
-                  "default, so when both are given `allow_survivors` wins.",
-        ),
-        "build_timeout_secs": attr.int(
-            default = -1,
-            doc = "Seconds before a mutant's compile is killed. `-1` (the default) means " +
-                  "no build timeout, matching cargo-mutants: build times vary too much " +
-                  "between machines to scale safely from a single measurement.",
-        ),
-        "confirm_caught_runs": attr.int(
-            default = 0,
-            doc = "How many times to re-run a *failing* `test_targets` entry before crediting " +
-                  "it as a catch. If any re-run passes, the scenario is scored as though the " +
-                  "tests passed and a `FLAKY` line is printed." +
-                  "\n\n" +
-                  "`0` (the default) trusts the first result. Raise it when a wrapped test " +
-                  "has flaky startup: a single spurious failure otherwise scores the mutant " +
-                  "`CAUGHT`, silently overstating the test suite.",
-        ),
-        "crate": attr.label(
-            mandatory = True,
-            aspects = [mutation_plan_aspect],
-            doc = "The `rust_library` crate to mutation-test. " +
-                  "The crate's inline `#[cfg(test)]` tests are compiled " +
-                  "and run against each mutation." +
-                  "\n\n" +
-                  "Mutants are compiled the way this target is: its `crate_features`, " +
-                  "its `rustc_flags` and its `data` are read from here, so none of them " +
-                  "have to be repeated on the mutation target.",
-        ),
-        "error_values": attr.string_list(
-            doc = "Extra error values to return from functions returning `Result`, e.g. " +
-                  "`[\"::anyhow::anyhow!(\\\"mutated\\\")\"]`. Forwarded as " +
-                  "`cargo mutants --error <value>`. Without this, cargo-mutants only " +
-                  "generates `Ok(..)` replacements, so error paths go untested.",
-        ),
-        "examine_re": attr.string_list(
-            doc = "Regular expression patterns selecting which mutants to run; anything " +
-                  "not matching is skipped. Forwarded as `cargo mutants --re <pattern>`. " +
-                  "The same basename caveat as `exclude_re` applies.",
-        ),
-        "exclude": attr.string_list(
-            doc = "Globs for source files to skip. A glob containing `/` matches the whole " +
-                  "workspace-relative path; one without matches a filename, or a directory " +
-                  "and its contents, anywhere. Applied before `file`. " +
-                  "\n\n" +
-                  "Unlike `exclude_re`, this matches real workspace-relative paths, because " +
-                  "it is applied here rather than inside cargo-mutants. It is also faster: " +
-                  "an excluded file never gets a cargo-mutants subprocess at all.",
-        ),
-        "exclude_re": attr.string_list(
-            doc = "Regular expression patterns to exclude mutants. " +
-                  "Each pattern is forwarded as `cargo mutants --exclude-re <pattern>`. " +
-                  "Note that cargo-mutants matches these against a mutant name whose path " +
-                  "is a bare basename (`lib.rs:2:5: ...`), because `--Zmutate-file` roots " +
-                  "the tree at the mutated file's own directory. A pattern anchored on a " +
-                  "workspace-relative path can therefore never match.",
-        ),
-        "expected_survivors": attr.label(
-            allow_single_file = True,
-            doc = "A checked-in list of mutants that are known to survive, one per line; " +
-                  "blank lines and `#` comments are ignored. The run fails if a mutant " +
-                  "survives that is not listed, *and* if a listed mutant no longer survives -- " +
-                  "a stale baseline quietly stops being a guarantee." +
-                  "\n\n" +
-                  "Entries are `path: description`, with no `line:col`. Line numbers churn " +
-                  "whenever anything above a mutant is edited, and this file's whole purpose " +
-                  "is to be stable across unrelated changes." +
-                  "\n\n" +
-                  "Setting this removes `missed` from `fail_on`: the list is the gate " +
-                  "instead. `bazel run //your:target.update` rewrites it from a fresh run.",
-        ),
-        "fail_on": attr.string_list(
-            default = ["missed", "timeout", "not_run"],
-            doc = "Outcomes that make this target fail. Accepted values are " +
-                  "`missed`, `timeout`, `unviable`, `failure`, `caught` and `success`, " +
-                  "matching cargo-mutants' outcome taxonomy, plus `not_run`. The default " +
-                  "fails on surviving mutants and on timeouts, and tolerates mutants that " +
-                  "do not compile (`unviable`), since those say nothing about test quality." +
-                  "\n\n" +
-                  "`not_run` is not an outcome: it counts mutants the runner never got to " +
-                  "because Bazel's test deadline was approaching. It fails by default " +
-                  "because the alternative is a target whose `size`/`timeout` is too small " +
-                  "evaluating a handful of mutants, or none, and passing anyway -- which " +
-                  "is indistinguishable from a healthy run. Raise `size`/`timeout` or add " +
-                  "`shard_count` rather than removing it; remove it only for a target that " +
-                  "deliberately samples.",
-        ),
-        "file": attr.string_list(
-            doc = "Globs for source files to mutate; with none, every source is mutated. " +
-                  "A glob containing `/` matches the whole workspace-relative path; one " +
-                  "without matches a filename, or a directory and its contents, anywhere. " +
-                  "Matched before `exclude`.",
-        ),
-        "in_diff": attr.label(
-            allow_single_file = True,
-            doc = "A unified diff. Only mutants whose span falls on a line the diff changes " +
-                  "are evaluated; everything else is neither caught nor missed and does not " +
-                  "appear in the score." +
-                  "\n\n" +
-                  "The diff must describe the tree being built, since its line numbers are " +
-                  "read against the sources on disk. In CI, write `git diff` to a file in the " +
-                  "workspace before invoking Bazel and point this at it." +
-                  "\n\n" +
-                  "A diff that touches no mutated source succeeds having evaluated nothing: a " +
-                  "change to documentation has nothing to mutation-test.",
-        ),
-        "infra_failure_patterns": attr.string_list(
-            doc = "Extra regular expressions that mark a failing `test_targets` entry as a " +
-                  "broken harness rather than a caught mutant. Matched per line of the run's " +
-                  "output, and *appended* to the built-in patterns (`^panic: `, " +
-                  "`^fatal error: `)." +
-                  "\n\n" +
-                  "A run classified this way fails the whole campaign with an explicit " +
-                  "message, because a harness that broke says nothing about the mutant and " +
-                  "scoring it `CAUGHT` would inflate the result. Exit codes 2, 126 and 127 " +
-                  "are treated the same way." +
-                  "\n\n" +
-                  "Deliberately not classified as infrastructure: a service exiting uncleanly " +
-                  "and health-check timeouts. A mutation that crashes a service or breaks a " +
-                  "health endpoint is a legitimate catch.",
-        ),
-        "jobs": attr.int(
-            default = 1,
-            doc = "How many mutants to evaluate at a time. `0` means one per available core." +
-                  "\n\n" +
-                  "The default of `1` leaves parallelism to Bazel, which is already running " +
-                  "other targets alongside this one; raise it when a single " +
-                  "`rust_mutation_test` dominates the build. Each worker gets its own staged " +
-                  "tree, `HOME` and `CARGO_HOME`, and results are reported in mutant order " +
-                  "however the work was scheduled." +
-                  "\n\n" +
-                  "Remember to raise `size`/`timeout` accordingly: they bound wall-clock " +
-                  "time, not work.",
-        ),
-        "minimum_test_timeout_secs": attr.int(
-            default = 20,
-            doc = "Floor for the derived test timeout, in seconds. Without it, a fast test " +
-                  "suite would produce a timeout so short that every mutant flakes.",
-        ),
-        "mutants_config": attr.label(
-            allow_single_file = [".toml"],
-            doc = "Optional cargo-mutants configuration file. " +
-                  "It is forwarded as `cargo mutants --config <path>`. " +
-                  "If all mutants are filtered out, the target succeeds and reports no mutants.",
-        ),
-        "rustc_flags": attr.string_list(
-            doc = "Additional flags passed through to rustc when compiling the baseline and " +
-                  "mutant test binaries." +
-                  "\n\n" +
-                  "Additional, not replacing: the crate's own `crate_features` and " +
-                  "`rustc_flags` are taken from the target named by `crate` and applied " +
-                  "first, so nothing has to be repeated here. These come last and can " +
-                  "therefore still override them.",
-        ),
-        "sharding": attr.string(
-            default = "slice",
-            values = [
-                "slice",
-                "round-robin",
-            ],
-            doc = "How mutants are distributed when Bazel's own `shard_count` is set on this " +
-                  "target. `slice` (the default, and cargo-mutants') gives each shard a " +
-                  "consecutive run of mutants, so successive builds within a shard differ " +
-                  "less and rustc has more to reuse. `round-robin` balances shard durations " +
-                  "better at the cost of build time." +
-                  "\n\n" +
-                  "Sharding uses `shard_count` rather than an attribute of this rule: each " +
-                  "shard then caches independently, works on RBE, and composes with " +
-                  "`--runs_per_test`.",
-        ),
-        "skip_calls": attr.string_list(
-            doc = "Function and method names whose calls should not be mutated. Forwarded " +
-                  "as `cargo mutants --skip-calls <name>`. Matches the final path " +
-                  "component only, ignoring type parameters.",
-        ),
-        "skip_calls_defaults": attr.string(
-            default = "auto",
-            values = [
-                "auto",
-                "true",
-                "false",
-            ],
-            doc = "Whether to also skip cargo-mutants' built-in `skip_calls` list " +
-                  "(currently `with_capacity`). `auto` (the default) leaves the decision " +
-                  "to cargo-mutants. A string rather than a bool because the flag is " +
-                  "tri-state upstream and Starlark bools cannot express \"unset\".",
-        ),
-        "test_args": attr.string_list(
-            default = ["--test-threads=1"],
-            doc = "Arguments passed to the synthesized test binary built from the crate's own " +
-                  "inline `#[cfg(test)]` tests. The default keeps libtest single-threaded, " +
-                  "which is what this rule has always done." +
-                  "\n\n" +
-                  "This does *not* apply to `test_targets` entries: those are real Bazel test " +
-                  "targets and take their arguments from their own `args` attribute.",
-        ),
-        "test_targets": attr.label_list(
-            aspects = [mutation_plan_aspect],
-            cfg = "target",
-            doc = "Test targets to run against each mutant. Any Bazel test target is " +
-                  "accepted, including ones that merely wrap a Rust test binary." +
-                  "\n\n" +
-                  "With this set, the crate's own inline `#[cfg(test)]` tests are no " +
-                  "longer compiled into a synthesized test binary; *only* the listed " +
-                  "targets run. To keep running the inline tests as well, list the " +
-                  "`rust_test(crate = ...)` target that wraps them." +
-                  "\n\n" +
-                  "For each mutant, every crate between the mutated one and each listed " +
-                  "target is recompiled -- rustc's Strict Version Hash rejects a stale " +
-                  "intermediate -- and the targets then run against a runfiles tree with " +
-                  "the rebuilt artifacts substituted in." +
-                  "\n\n" +
-                  "A target listed here must transitively depend on `crate`, or recompile " +
-                  "its sources itself as `rust_test(crate = ...)` does. Otherwise nothing " +
-                  "the mutation changes can reach the code under test and every mutant is " +
-                  "reported `MISSED`." +
-                  "\n\n" +
-                  "Named `test_targets` rather than `tests` to stay clear of the " +
-                  "attribute name Bazel reserves on `test_suite`.",
-        ),
-        "test_timeout_secs": attr.int(
-            default = -1,
-            doc = "Seconds before a mutant's tests are killed. `-1` (the default) derives " +
-                  "the timeout from the baseline: " +
-                  "`max(minimum_test_timeout_secs, ceil(baseline * timeout_multiplier))`. " +
-                  "The whole process group is killed, so a mutant that spawns children " +
-                  "cannot leak them.",
-        ),
-        "timeout_multiplier": attr.string(
-            default = "5.0",
-            doc = "Multiplier applied to the baseline test duration to derive the mutant " +
-                  "test timeout. A string because Starlark has no float attribute type.",
-        ),
-        "use_libtest_harness": attr.bool(
-            default = True,
-            doc = "Whether the synthesized mutant test binary uses the libtest harness. " +
-                  "`True` compiles with `--test`; `False` compiles with `--cfg test`, " +
-                  "matching `rust_test`'s attribute of the same name. Hardcoding `--test` " +
-                  "for a crate that supplies its own `main` produces a binary with no " +
-                  "entry point." +
-                  "\n\n" +
-                  "Rarely needed: the setting is read from the target named by `crate`, " +
-                  "so a `rust_test(use_libtest_harness = False)` is already honoured. " +
-                  "Setting `False` here as well forces the issue for a `crate` whose own " +
-                  "rule has no such attribute. It cannot force the harness back *on*, " +
-                  "since a crate that says it has no libtest harness is the authority.",
-        ),
-        # These two run at test time, as and inside the test binary, so they
-        # belong in the target configuration -- their flags should be the ones
-        # the test was configured with, not the ones build tools get.
-        # `_check_toolchain_can_run_what_it_builds` already rejects any
-        # configuration where exec and target differ, so nothing this rule
-        # supports changes shape; what changes is where the flags come from.
-        "_cargo_mutants": attr.label(
-            default = Label("//private:cargo_mutants"),
-            executable = True,
-            cfg = "target",
-        ),
-        # This one really is a build tool: it runs during analysis-time actions
-        # to produce the params files.
-        "_mutation_args_writer": attr.label(
-            default = Label("//private:mutation_args_writer"),
-            executable = True,
-            cfg = "exec",
-        ),
-        "_mutation_runner": attr.label(
-            default = Label("//private:runner"),
-            executable = True,
-            cfg = "target",
-        ),
-    } | RUSTC_ATTRS,
-    test = True,
-    fragments = ["cpp"],
-    toolchains = [
-        str(Label("@rules_rust//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+        attrs = {
+            "allow_survivors": attr.bool(
+                default = False,
+                doc = "Deprecated: use `fail_on` instead. If True, removes `\"missed\"` from " +
+                      "`fail_on`, so surviving mutants are reported but do not fail the test. " +
+                      "Starlark cannot distinguish an unset `fail_on` from one set to its " +
+                      "default, so when both are given `allow_survivors` wins.",
+            ),
+            "build_timeout_secs": attr.int(
+                default = -1,
+                doc = "Seconds before a mutant's compile is killed. `-1` (the default) means " +
+                      "no build timeout, matching cargo-mutants: build times vary too much " +
+                      "between machines to scale safely from a single measurement.",
+            ),
+            "confirm_caught_runs": attr.int(
+                default = 0,
+                doc = "How many times to re-run a *failing* `test_targets` entry before crediting " +
+                      "it as a catch. If any re-run passes, the scenario is scored as though the " +
+                      "tests passed and a `FLAKY` line is printed." +
+                      "\n\n" +
+                      "`0` (the default) trusts the first result. Raise it when a wrapped test " +
+                      "has flaky startup: a single spurious failure otherwise scores the mutant " +
+                      "`CAUGHT`, silently overstating the test suite.",
+            ),
+            "crate": attr.label(
+                mandatory = True,
+                aspects = [plan_aspect],
+                doc = "The `rust_library` crate to mutation-test. " +
+                      "The crate's inline `#[cfg(test)]` tests are compiled " +
+                      "and run against each mutation." +
+                      "\n\n" +
+                      "Mutants are compiled the way this target is: its `crate_features`, " +
+                      "its `rustc_flags` and its `data` are read from here, so none of them " +
+                      "have to be repeated on the mutation target.",
+            ),
+            "error_values": attr.string_list(
+                doc = "Extra error values to return from functions returning `Result`, e.g. " +
+                      "`[\"::anyhow::anyhow!(\\\"mutated\\\")\"]`. Forwarded as " +
+                      "`cargo mutants --error <value>`. Without this, cargo-mutants only " +
+                      "generates `Ok(..)` replacements, so error paths go untested.",
+            ),
+            "examine_re": attr.string_list(
+                doc = "Regular expression patterns selecting which mutants to run; anything " +
+                      "not matching is skipped. Forwarded as `cargo mutants --re <pattern>`. " +
+                      "The same basename caveat as `exclude_re` applies.",
+            ),
+            "exclude": attr.string_list(
+                doc = "Globs for source files to skip. A glob containing `/` matches the whole " +
+                      "workspace-relative path; one without matches a filename, or a directory " +
+                      "and its contents, anywhere. Applied before `file`. " +
+                      "\n\n" +
+                      "Unlike `exclude_re`, this matches real workspace-relative paths, because " +
+                      "it is applied here rather than inside cargo-mutants. It is also faster: " +
+                      "an excluded file never gets a cargo-mutants subprocess at all.",
+            ),
+            "exclude_re": attr.string_list(
+                doc = "Regular expression patterns to exclude mutants. " +
+                      "Each pattern is forwarded as `cargo mutants --exclude-re <pattern>`. " +
+                      "Note that cargo-mutants matches these against a mutant name whose path " +
+                      "is a bare basename (`lib.rs:2:5: ...`), because `--Zmutate-file` roots " +
+                      "the tree at the mutated file's own directory. A pattern anchored on a " +
+                      "workspace-relative path can therefore never match.",
+            ),
+            "expected_survivors": attr.label(
+                allow_single_file = True,
+                doc = "A checked-in list of mutants that are known to survive, one per line; " +
+                      "blank lines and `#` comments are ignored. The run fails if a mutant " +
+                      "survives that is not listed, *and* if a listed mutant no longer survives -- " +
+                      "a stale baseline quietly stops being a guarantee." +
+                      "\n\n" +
+                      "Entries are `path: description`, with no `line:col`. Line numbers churn " +
+                      "whenever anything above a mutant is edited, and this file's whole purpose " +
+                      "is to be stable across unrelated changes." +
+                      "\n\n" +
+                      "Setting this removes `missed` from `fail_on`: the list is the gate " +
+                      "instead. `bazel run //your:target.update` rewrites it from a fresh run.",
+            ),
+            "fail_on": attr.string_list(
+                default = ["missed", "timeout", "not_run"],
+                doc = "Outcomes that make this target fail. Accepted values are " +
+                      "`missed`, `timeout`, `unviable`, `failure`, `caught` and `success`, " +
+                      "matching cargo-mutants' outcome taxonomy, plus `not_run`. The default " +
+                      "fails on surviving mutants and on timeouts, and tolerates mutants that " +
+                      "do not compile (`unviable`), since those say nothing about test quality." +
+                      "\n\n" +
+                      "`not_run` is not an outcome: it counts mutants the runner never got to " +
+                      "because Bazel's test deadline was approaching. It fails by default " +
+                      "because the alternative is a target whose `size`/`timeout` is too small " +
+                      "evaluating a handful of mutants, or none, and passing anyway -- which " +
+                      "is indistinguishable from a healthy run. Raise `size`/`timeout` or add " +
+                      "`shard_count` rather than removing it; remove it only for a target that " +
+                      "deliberately samples.",
+            ),
+            "file": attr.string_list(
+                doc = "Globs for source files to mutate; with none, every source is mutated. " +
+                      "A glob containing `/` matches the whole workspace-relative path; one " +
+                      "without matches a filename, or a directory and its contents, anywhere. " +
+                      "Matched before `exclude`.",
+            ),
+            "in_diff": attr.label(
+                allow_single_file = True,
+                doc = "A unified diff. Only mutants whose span falls on a line the diff changes " +
+                      "are evaluated; everything else is neither caught nor missed and does not " +
+                      "appear in the score." +
+                      "\n\n" +
+                      "The diff must describe the tree being built, since its line numbers are " +
+                      "read against the sources on disk. In CI, write `git diff` to a file in the " +
+                      "workspace before invoking Bazel and point this at it." +
+                      "\n\n" +
+                      "A diff that touches no mutated source succeeds having evaluated nothing: a " +
+                      "change to documentation has nothing to mutation-test.",
+            ),
+            "infra_failure_patterns": attr.string_list(
+                doc = "Extra regular expressions that mark a failing `test_targets` entry as a " +
+                      "broken harness rather than a caught mutant. Matched per line of the run's " +
+                      "output, and *appended* to the built-in patterns (`^panic: `, " +
+                      "`^fatal error: `)." +
+                      "\n\n" +
+                      "A run classified this way fails the whole campaign with an explicit " +
+                      "message, because a harness that broke says nothing about the mutant and " +
+                      "scoring it `CAUGHT` would inflate the result. Exit codes 2, 126 and 127 " +
+                      "are treated the same way." +
+                      "\n\n" +
+                      "Deliberately not classified as infrastructure: a service exiting uncleanly " +
+                      "and health-check timeouts. A mutation that crashes a service or breaks a " +
+                      "health endpoint is a legitimate catch.",
+            ),
+            "jobs": attr.int(
+                default = 1,
+                doc = "How many mutants to evaluate at a time. `0` means one per available core." +
+                      "\n\n" +
+                      "The default of `1` leaves parallelism to Bazel, which is already running " +
+                      "other targets alongside this one; raise it when a single " +
+                      "`rust_mutation_test` dominates the build. Each worker gets its own staged " +
+                      "tree, `HOME` and `CARGO_HOME`, and results are reported in mutant order " +
+                      "however the work was scheduled." +
+                      "\n\n" +
+                      "Remember to raise `size`/`timeout` accordingly: they bound wall-clock " +
+                      "time, not work.",
+            ),
+            "minimum_test_timeout_secs": attr.int(
+                default = 20,
+                doc = "Floor for the derived test timeout, in seconds. Without it, a fast test " +
+                      "suite would produce a timeout so short that every mutant flakes.",
+            ),
+            "mutants_config": attr.label(
+                allow_single_file = [".toml"],
+                doc = "Optional cargo-mutants configuration file. " +
+                      "It is forwarded as `cargo mutants --config <path>`. " +
+                      "If all mutants are filtered out, the target succeeds and reports no mutants.",
+            ),
+            "rustc_flags": attr.string_list(
+                doc = "Additional flags passed through to rustc when compiling the baseline and " +
+                      "mutant test binaries." +
+                      "\n\n" +
+                      "Additional, not replacing: the crate's own `crate_features` and " +
+                      "`rustc_flags` are taken from the target named by `crate` and applied " +
+                      "first, so nothing has to be repeated here. These come last and can " +
+                      "therefore still override them.",
+            ),
+            "sharding": attr.string(
+                default = "slice",
+                values = [
+                    "slice",
+                    "round-robin",
+                ],
+                doc = "How mutants are distributed when Bazel's own `shard_count` is set on this " +
+                      "target. `slice` (the default, and cargo-mutants') gives each shard a " +
+                      "consecutive run of mutants, so successive builds within a shard differ " +
+                      "less and rustc has more to reuse. `round-robin` balances shard durations " +
+                      "better at the cost of build time." +
+                      "\n\n" +
+                      "Sharding uses `shard_count` rather than an attribute of this rule: each " +
+                      "shard then caches independently, works on RBE, and composes with " +
+                      "`--runs_per_test`.",
+            ),
+            "skip_calls": attr.string_list(
+                doc = "Function and method names whose calls should not be mutated. Forwarded " +
+                      "as `cargo mutants --skip-calls <name>`. Matches the final path " +
+                      "component only, ignoring type parameters.",
+            ),
+            "skip_calls_defaults": attr.string(
+                default = "auto",
+                values = [
+                    "auto",
+                    "true",
+                    "false",
+                ],
+                doc = "Whether to also skip cargo-mutants' built-in `skip_calls` list " +
+                      "(currently `with_capacity`). `auto` (the default) leaves the decision " +
+                      "to cargo-mutants. A string rather than a bool because the flag is " +
+                      "tri-state upstream and Starlark bools cannot express \"unset\".",
+            ),
+            "test_args": attr.string_list(
+                default = ["--test-threads=1"],
+                doc = "Arguments passed to the synthesized test binary built from the crate's own " +
+                      "inline `#[cfg(test)]` tests. The default keeps libtest single-threaded, " +
+                      "which is what this rule has always done." +
+                      "\n\n" +
+                      "This does *not* apply to `test_targets` entries: those are real Bazel test " +
+                      "targets and take their arguments from their own `args` attribute.",
+            ),
+            "test_targets": attr.label_list(
+                aspects = [plan_aspect],
+                cfg = "target",
+                doc = "Test targets to run against each mutant. Any Bazel test target is " +
+                      "accepted, including ones that merely wrap a Rust test binary." +
+                      "\n\n" +
+                      "With this set, the crate's own inline `#[cfg(test)]` tests are no " +
+                      "longer compiled into a synthesized test binary; *only* the listed " +
+                      "targets run. To keep running the inline tests as well, list the " +
+                      "`rust_test(crate = ...)` target that wraps them." +
+                      "\n\n" +
+                      "For each mutant, every crate between the mutated one and each listed " +
+                      "target is recompiled -- rustc's Strict Version Hash rejects a stale " +
+                      "intermediate -- and the targets then run against a runfiles tree with " +
+                      "the rebuilt artifacts substituted in." +
+                      "\n\n" +
+                      "A target listed here must transitively depend on `crate`, or recompile " +
+                      "its sources itself as `rust_test(crate = ...)` does. Otherwise nothing " +
+                      "the mutation changes can reach the code under test and every mutant is " +
+                      "reported `MISSED`." +
+                      "\n\n" +
+                      "Named `test_targets` rather than `tests` to stay clear of the " +
+                      "attribute name Bazel reserves on `test_suite`.",
+            ),
+            "test_timeout_secs": attr.int(
+                default = -1,
+                doc = "Seconds before a mutant's tests are killed. `-1` (the default) derives " +
+                      "the timeout from the baseline: " +
+                      "`max(minimum_test_timeout_secs, ceil(baseline * timeout_multiplier))`. " +
+                      "The whole process group is killed, so a mutant that spawns children " +
+                      "cannot leak them.",
+            ),
+            "timeout_multiplier": attr.string(
+                default = "5.0",
+                doc = "Multiplier applied to the baseline test duration to derive the mutant " +
+                      "test timeout. A string because Starlark has no float attribute type.",
+            ),
+            "use_libtest_harness": attr.bool(
+                default = True,
+                doc = "Whether the synthesized mutant test binary uses the libtest harness. " +
+                      "`True` compiles with `--test`; `False` compiles with `--cfg test`, " +
+                      "matching `rust_test`'s attribute of the same name. Hardcoding `--test` " +
+                      "for a crate that supplies its own `main` produces a binary with no " +
+                      "entry point." +
+                      "\n\n" +
+                      "Rarely needed: the setting is read from the target named by `crate`, " +
+                      "so a `rust_test(use_libtest_harness = False)` is already honoured. " +
+                      "Setting `False` here as well forces the issue for a `crate` whose own " +
+                      "rule has no such attribute. It cannot force the harness back *on*, " +
+                      "since a crate that says it has no libtest harness is the authority.",
+            ),
+            # These two run at test time, as and inside the test binary, so they
+            # belong in the target configuration -- their flags should be the ones
+            # the test was configured with, not the ones build tools get.
+            # `_check_toolchain_can_run_what_it_builds` already rejects any
+            # configuration where exec and target differ, so nothing this rule
+            # supports changes shape; what changes is where the flags come from.
+            "_cargo_mutants": attr.label(
+                default = Label("//private:cargo_mutants"),
+                executable = True,
+                cfg = "target",
+            ),
+            # This one really is a build tool: it runs during analysis-time actions
+            # to produce the params files.
+            "_mutation_args_writer": attr.label(
+                default = Label("//private:mutation_args_writer"),
+                executable = True,
+                cfg = "exec",
+            ),
+            "_mutation_runner": attr.label(
+                default = Label("//private:runner"),
+                executable = True,
+                cfg = "target",
+            ),
+        } | api.rustc_attrs,
+        test = True,
+        fragments = ["cpp"],
+        toolchains = [
+            str(Label(api.toolchain_type)),
+            config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
+        ],
+    )
+
+_rust_mutation_test = _rust_mutation_test_rule(
+    _rules_rust_mutation_test_impl,
+    RULES_RUST_API,
+    mutation_plan_aspect,
+)
+
+_rules_rs_mutation_test = _rust_mutation_test_rule(
+    _rules_rs_mutation_test_impl,
+    RULES_RS_API,
+    rules_rs_mutation_plan_aspect,
 )
 
 _UPDATE_SCRIPT = """#!/usr/bin/env bash
@@ -864,7 +884,7 @@ _expected_survivors_update = rule(
 # `//:defs.bzl`; nothing should depend on this name.
 rust_mutation_test_attributes = _rust_mutation_test
 
-def rust_mutation_test(name, expected_survivors = None, **kwargs):
+def rust_mutation_test(name, expected_survivors = None, ruleset = "rules_rust", **kwargs):
     """Mutation testing for a Rust library crate.
 
     See the `rust_mutation_test` rule documentation for the full attribute list.
@@ -878,8 +898,18 @@ def rust_mutation_test(name, expected_survivors = None, **kwargs):
         name (str): The target name.
         expected_survivors (Label): Optional checked-in list of mutants known to
             survive. Generates a `<name>.update` target that rewrites it.
+        ruleset (str): Rust rules implementation that owns `crate`. Use
+            `"rules_rs"` for targets loaded from `@rules_rs`; the default is
+            `"rules_rust"`.
         **kwargs: Passed through to the `rust_mutation_test` rule.
     """
+    rules = {
+        "rules_rs": _rules_rs_mutation_test,
+        "rules_rust": _rust_mutation_test,
+    }
+    if ruleset not in rules:
+        fail("ruleset must be one of {}, got {}".format(sorted(rules.keys()), ruleset))
+
     caller_tags = list(kwargs.pop("tags", None) or [])
 
     # Bazel's local scheduler budgets one core per test action. A target with
@@ -895,7 +925,7 @@ def rust_mutation_test(name, expected_survivors = None, **kwargs):
     if type(jobs) == "int" and jobs > 1:
         test_tags = caller_tags + ["cpu:{}".format(jobs)]
 
-    _rust_mutation_test(
+    rules[ruleset](
         name = name,
         expected_survivors = expected_survivors,
         tags = test_tags,

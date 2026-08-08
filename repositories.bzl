@@ -4,8 +4,13 @@ load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 load("//3rdparty/crates:crates.bzl", "crate_repositories")
 
 # buildifier: disable=unnamed-macro
-def rust_mutation_dependencies():
+def rust_mutation_dependencies(_include_rules_rs = True):
     """Declare dependencies needed for mutation testing.
+
+    Args:
+        _include_rules_rs (bool): Whether to fetch the patched rules_rust API
+            repository for WORKSPACE consumers. Disabled by the Bzlmod
+            extension, which imports the repository created by rules_rs.
 
     Returns:
         list[struct(repo=str, is_dev_dep=bool)]: A list of the repositories
@@ -29,7 +34,22 @@ filegroup(
         urls = ["https://codeload.github.com/sourcefrog/cargo-mutants/tar.gz/8ab1dc786a1f61a4e370416cc6c68b81a704e917"],
     )
 
+    # The rule implementations load both API adapters eagerly. WORKSPACE has
+    # no module extension through which to import rules_rs's patched
+    # rules_rust repository, so provide the exact archive used by the pinned
+    # rules_rs release. Bzlmod imports the extension-generated repository
+    # instead; `_rust_ext_impl` disables this copy below.
+    if _include_rules_rs:
+        http_archive(
+            name = "rules_rs_rules_rust",
+            integrity = "sha256-iyEJ87x+O9+F78xJbnmK1xwMYVtVfLrvhIzuCTDRTnc=",
+            strip_prefix = "rules_rust-02fe2a021fe294233af9f76176323331a3edd807",
+            url = "https://github.com/hermeticbuild/rules_rust/releases/download/source-02fe2a021fe294233af9f76176323331a3edd807/rules_rust-02fe2a021fe294233af9f76176323331a3edd807.tar.gz",
+        )
+
     direct_deps = []
     direct_deps.append(struct(repo = "cargo_mutants_src", is_dev_dep = False))
+    if _include_rules_rs:
+        direct_deps.append(struct(repo = "rules_rs_rules_rust", is_dev_dep = False))
     direct_deps.extend(crate_repositories())
     return direct_deps

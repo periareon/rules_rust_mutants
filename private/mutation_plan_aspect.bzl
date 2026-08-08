@@ -23,11 +23,6 @@ silently vanish from the reconstructed command line, so mutants would compile
 with different flags than the real build.
 """
 
-# buildifier: disable=bzl-visibility
-load("@rules_rust//rust/private:common.bzl", "rust_common")
-
-# buildifier: disable=bzl-visibility
-load("@rules_rust//rust/private:rust.bzl", "RUSTC_ATTRS")
 load(
     ":mutation_compile.bzl",
     "crate_rule_attrs",
@@ -35,6 +30,7 @@ load(
     "rlocation_path",
     "stripped_path",
 )
+load(":rust_apis.bzl", "RULES_RS_API", "RULES_RUST_API")
 
 MutationCompilePlanInfo = provider(
     doc = "The compile nodes reachable from a target, in dependency order.",
@@ -111,14 +107,14 @@ def _collect_transitive(ctx):
                 nodes.append(dep[MutationCompilePlanInfo].nodes)
     return nodes
 
-def _mutation_plan_aspect_impl(target, ctx):
+def _mutation_plan_aspect_impl(target, ctx, api):
     transitive_nodes = _collect_transitive(ctx)
 
     crate_info = None
-    if rust_common.crate_info in target:
-        crate_info = target[rust_common.crate_info]
-    elif rust_common.test_crate_info in target:
-        crate_info = target[rust_common.test_crate_info].crate
+    if api.rust_common.crate_info in target:
+        crate_info = target[api.rust_common.crate_info]
+    elif api.rust_common.test_crate_info in target:
+        crate_info = target[api.rust_common.test_crate_info].crate
 
     if not crate_info:
         # A non-Rust node, e.g. a test wrapper. Pass the walk through it rather
@@ -137,6 +133,7 @@ def _mutation_plan_aspect_impl(target, ctx):
         target = target,
         crate = crate_info,
         args_writer = ctx.executable._mutation_args_writer,
+        api = api,
     )
 
     # The path this artifact has in reconstructed rustc arguments. Any
@@ -200,22 +197,39 @@ def _mutation_plan_aspect_impl(target, ctx):
         nodes = depset([node], transitive = transitive_nodes, order = "postorder"),
     )]
 
-mutation_plan_aspect = aspect(
-    implementation = _mutation_plan_aspect_impl,
-    attr_aspects = _ASPECT_ATTRS,
-    # Deliberately no `required_providers`: see the module docstring.
-    attrs = RUSTC_ATTRS | {
-        "_mutation_args_writer": attr.label(
-            default = Label("//private:mutation_args_writer"),
-            executable = True,
-            cfg = "exec",
-        ),
-    },
-    fragments = ["cpp"],
-    toolchains = [
-        str(Label("@rules_rust//rust:toolchain_type")),
-        config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
-    ],
+def _rules_rust_mutation_plan_aspect_impl(target, ctx):
+    return _mutation_plan_aspect_impl(target, ctx, RULES_RUST_API)
+
+def _rules_rs_mutation_plan_aspect_impl(target, ctx):
+    return _mutation_plan_aspect_impl(target, ctx, RULES_RS_API)
+
+def _mutation_plan_aspect(implementation, api):
+    return aspect(
+        implementation = implementation,
+        attr_aspects = _ASPECT_ATTRS,
+        # Deliberately no `required_providers`: see the module docstring.
+        attrs = api.rustc_attrs | {
+            "_mutation_args_writer": attr.label(
+                default = Label("//private:mutation_args_writer"),
+                executable = True,
+                cfg = "exec",
+            ),
+        },
+        fragments = ["cpp"],
+        toolchains = [
+            str(Label(api.toolchain_type)),
+            config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
+        ],
+    )
+
+mutation_plan_aspect = _mutation_plan_aspect(
+    _rules_rust_mutation_plan_aspect_impl,
+    RULES_RUST_API,
+)
+
+rules_rs_mutation_plan_aspect = _mutation_plan_aspect(
+    _rules_rs_mutation_plan_aspect_impl,
+    RULES_RS_API,
 )
 
 def compute_rebuild_set(nodes, mutated_key, mutated_srcs):

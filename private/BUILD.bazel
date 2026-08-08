@@ -96,6 +96,7 @@ bzl_library(
     # should not break silently if the package default narrows again.
     visibility = ["//:__subpackages__"],
     deps = [
+        "@rules_rs_rules_rust//rust:bzl_lib",
         "@rules_rust//rust:bzl_lib",
     ],
 )

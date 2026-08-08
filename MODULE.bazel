@@ -6,12 +6,21 @@ module(
 )
 
 bazel_dep(name = "rules_rust", version = "0.69.0")
-bazel_dep(name = "bazel_features", version = "1.32.0")
-bazel_dep(name = "bazel_skylib", version = "1.8.2")
+bazel_dep(name = "rules_rs", version = "0.0.102")
+bazel_dep(name = "bazel_features", version = "1.47.0")
+bazel_dep(name = "bazel_skylib", version = "1.9.0")
+
 # Both are used only by `//test` and `//docs`; a consumer of this module
 # never loads either, so neither belongs in its dependency graph.
-bazel_dep(name = "platforms", version = "1.0.0", dev_dependency = True)
+bazel_dep(name = "platforms", version = "1.1.0", dev_dependency = True)
 bazel_dep(name = "rules_shell", version = "0.6.1", dev_dependency = True)
+
+# rules_rs builds Rust targets through a patched rules_rust repository created
+# by this extension. Import that exact repository under a distinct apparent
+# name: provider and toolchain identities are repository-specific, so fetching
+# another copy of the same sources would not be compatible.
+rules_rs_rules_rust_ext = use_extension("@rules_rs//rs:rules_rust.bzl", "rules_rust")
+use_repo(rules_rs_rules_rust_ext, rules_rs_rules_rust = "rules_rust")
 
 rust_ext = use_extension("//:extensions.bzl", "rust_ext")
 use_repo(

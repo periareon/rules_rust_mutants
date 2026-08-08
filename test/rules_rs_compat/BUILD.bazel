@@ -1,0 +1,21 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+load("@rules_rust_mutants//:defs.bzl", "rust_mutation_test")
+
+rust_library(
+    name = "example",
+    srcs = ["lib.rs"],
+    edition = "2021",
+)
+
+rust_test(
+    name = "example_test",
+    crate = ":example",
+)
+
+rust_mutation_test(
+    name = "example_mutation_test",
+    crate = ":example",
+    ruleset = "rules_rs",
+    test_targets = [":example_test"],
+)

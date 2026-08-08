@@ -48,6 +48,24 @@ rust_mutation_test(
 )
 ```
 
+For a crate built through `@rules_rs`, set `ruleset = "rules_rs"` so the
+mutation rule uses the same provider and toolchain identity:
+
+```python
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+
+rust_library(
+    name = "my_lib",
+    srcs = ["lib.rs"],
+)
+
+rust_mutation_test(
+    name = "my_lib_mutation_test",
+    crate = ":my_lib",
+    ruleset = "rules_rs",
+)
+```
+
 Run with:
 ```
 bazel test //:my_lib_mutation_test --test_output=all

@@ -88,6 +88,28 @@ rust_mutation_test(
 )
 ```
 
+For a crate built with `rules_rs`, load its wrapper and select the matching
+provider/toolchain adapter:
+
+```python
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rust_mutants//:defs.bzl", "rust_mutation_test")
+
+rust_library(
+    name = "my_lib",
+    srcs = ["lib.rs"],
+)
+
+rust_mutation_test(
+    name = "my_lib_mutation_test",
+    crate = ":my_lib",
+    ruleset = "rules_rs",
+)
+```
+
+`ruleset` must match the repository that created the crate's `CrateInfo`.
+Omit it for `rules_rust`; set it to `"rules_rs"` for `rules_rs` wrappers.
+
 Run:
 
 ```bash

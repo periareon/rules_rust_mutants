@@ -1,0 +1,17 @@
+module(name = "rules_rs_compat_test")
+
+bazel_dep(name = "rules_rs", version = "0.0.102")
+bazel_dep(name = "rules_rust_mutants", version = "0.0.0")
+local_path_override(
+    module_name = "rules_rust_mutants",
+    path = "../../",
+)
+
+toolchains = use_extension("@rules_rs//rs/toolchains:module_extension.bzl", "toolchains")
+toolchains.toolchain(
+    edition = "2021",
+    version = "1.88.0",
+)
+use_repo(toolchains, "default_rust_toolchains")
+
+register_toolchains("@default_rust_toolchains//:all")

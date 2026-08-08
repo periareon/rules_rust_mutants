@@ -5,7 +5,7 @@ load("//:repositories.bzl", "rust_mutation_dependencies")
 
 def _rust_ext_impl(module_ctx):
     direct_deps = []
-    direct_deps.extend(rust_mutation_dependencies())
+    direct_deps.extend(rust_mutation_dependencies(_include_rules_rs = False))
 
     metadata_kwargs = {
         "root_module_direct_deps": [repo.repo for repo in direct_deps],
