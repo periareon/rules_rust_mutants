@@ -13,7 +13,6 @@ load("@rules_rust//rust/private:rust.bzl", "RUSTC_ATTRS")
 load(
     ":mutation_compile.bzl",
     "compile_model",
-    "dedupe_files",
     "rlocation_path",
     "stripped_path",
 )
@@ -150,11 +149,20 @@ def _check_test_targets_reach_the_crate(ctx, rebuild_order):
                 target.label,
                 ctx.label,
             ))
-        reachable = False
-        for node in target[MutationCompilePlanInfo].nodes.to_list():
-            if node.key in rebuild_keys:
-                reachable = True
-                break
+        plan = target[MutationCompilePlanInfo]
+        if plan.node:
+            # The rebuild set is closed upwards -- a node joins it as soon as
+            # any direct dependency has -- so a Rust target is affected exactly
+            # when its own node is in the set. No closure walk needed.
+            reachable = plan.node.key in rebuild_keys
+        else:
+            # A wrapper provides no crate of its own; the test binary it drives
+            # is somewhere on the other side of it.
+            reachable = False
+            for node in plan.nodes.to_list():
+                if node.key in rebuild_keys:
+                    reachable = True
+                    break
         if not reachable:
             fail(
                 ("`test_targets` entry {} on {} does not transitively depend on {} " +
@@ -340,33 +348,6 @@ def _rust_mutation_test_impl(ctx):
     args_content.add("--rustc-env-files-list", model.rustc_env_files_list.short_path)
     if ctx.file.mutants_config:
         args_content.add("--mutants-config", ctx.file.mutants_config.short_path)
-    for pattern in ctx.attr.exclude_re:
-        args_content.add("--exclude-re", pattern)
-    for pattern in ctx.attr.examine_re:
-        args_content.add("--examine-re", pattern)
-    for name in ctx.attr.skip_calls:
-        args_content.add("--skip-calls", name)
-    if ctx.attr.skip_calls_defaults != "auto":
-        args_content.add("--skip-calls-defaults", ctx.attr.skip_calls_defaults)
-    for value in ctx.attr.error_values:
-        args_content.add("--error-value", value)
-    for pattern in ctx.attr.file:
-        args_content.add("--file-glob", pattern)
-    for pattern in ctx.attr.exclude:
-        args_content.add("--exclude-glob", pattern)
-    for pattern in ctx.attr.infra_failure_patterns:
-        args_content.add("--infra-failure-pattern", pattern)
-    args_content.add("--confirm-caught-runs", str(ctx.attr.confirm_caught_runs))
-    args_content.add("--jobs", str(ctx.attr.jobs))
-    args_content.add("--sharding", ctx.attr.sharding)
-    if ctx.file.in_diff:
-        args_content.add("--in-diff", ctx.file.in_diff.short_path)
-    if ctx.file.expected_survivors:
-        args_content.add("--expected-survivors", ctx.file.expected_survivors.short_path)
-        args_content.add("--expected-survivors-source", ctx.file.expected_survivors.short_path)
-        args_content.add("--update-target", "{}.update".format(ctx.label))
-    for test_arg in ctx.attr.test_args:
-        args_content.add("--test-arg", test_arg)
     for outcome in ctx.attr.fail_on:
         if outcome not in _FAIL_ON_VALUES:
             fail("Invalid `fail_on` value {} on {}; expected one of {}".format(
@@ -374,14 +355,37 @@ def _rust_mutation_test_impl(ctx):
                 ctx.label,
                 ", ".join([repr(value) for value in _FAIL_ON_VALUES]),
             ))
-        args_content.add("--fail-on", outcome)
+
+    args_content.add_all(ctx.attr.exclude_re, before_each = "--exclude-re")
+    args_content.add_all(ctx.attr.examine_re, before_each = "--examine-re")
+    args_content.add_all(ctx.attr.skip_calls, before_each = "--skip-calls")
+    if ctx.attr.skip_calls_defaults != "auto":
+        args_content.add("--skip-calls-defaults", ctx.attr.skip_calls_defaults)
+    args_content.add_all(ctx.attr.error_values, before_each = "--error-value")
+    args_content.add_all(ctx.attr.file, before_each = "--file-glob")
+    args_content.add_all(ctx.attr.exclude, before_each = "--exclude-glob")
+    args_content.add_all(
+        ctx.attr.infra_failure_patterns,
+        before_each = "--infra-failure-pattern",
+    )
+    args_content.add("--confirm-caught-runs", ctx.attr.confirm_caught_runs)
+    args_content.add("--jobs", ctx.attr.jobs)
+    args_content.add("--sharding", ctx.attr.sharding)
+    if ctx.file.in_diff:
+        args_content.add("--in-diff", ctx.file.in_diff.short_path)
+    if ctx.file.expected_survivors:
+        args_content.add("--expected-survivors", ctx.file.expected_survivors.short_path)
+        args_content.add("--expected-survivors-source", ctx.file.expected_survivors.short_path)
+        args_content.add("--update-target", "{}.update".format(ctx.label))
+    args_content.add_all(ctx.attr.test_args, before_each = "--test-arg")
+    args_content.add_all(ctx.attr.fail_on, before_each = "--fail-on")
     if ctx.attr.allow_survivors:
         args_content.add("--allow-survivors")
     if ctx.attr.test_timeout_secs >= 0:
-        args_content.add("--test-timeout-secs", str(ctx.attr.test_timeout_secs))
+        args_content.add("--test-timeout-secs", ctx.attr.test_timeout_secs)
     if ctx.attr.build_timeout_secs >= 0:
-        args_content.add("--build-timeout-secs", str(ctx.attr.build_timeout_secs))
-    args_content.add("--minimum-test-timeout-secs", str(ctx.attr.minimum_test_timeout_secs))
+        args_content.add("--build-timeout-secs", ctx.attr.build_timeout_secs)
+    args_content.add("--minimum-test-timeout-secs", ctx.attr.minimum_test_timeout_secs)
     args_content.add("--timeout-multiplier", ctx.attr.timeout_multiplier)
     ctx.actions.write(args_file, args_content)
 
@@ -389,52 +393,58 @@ def _rust_mutation_test_impl(ctx):
     ctx.actions.symlink(output = runner, target_file = ctx.executable._mutation_runner)
 
     # Collect all files needed at test time.
-    runfiles_files = dedupe_files(
-        [
-            args_file,
-            plan_file,
-            model.params_file,
-            model.sources_file,
-            model.inputs_file,
-            model.rustc_env_file,
-            model.rustc_env_files_list,
-            toolchain.rustc,
-            toolchain.cargo,
-            cargo_mutants_tool,
-        ] + model.compile_inputs_list +
-        ([ctx.file.mutants_config] if ctx.file.mutants_config else []) +
-        ([ctx.file.in_diff] if ctx.file.in_diff else []) +
-        ([ctx.file.expected_survivors] if ctx.file.expected_survivors else []),
-    )
+    #
+    # The compile closure goes in as a depset rather than a list: it is the
+    # largest thing this rule touches, and flattening it here to deduplicate
+    # would also collapse two artifacts that share a `short_path` but come from
+    # different configurations -- silently keeping whichever came first, which
+    # is the same hazard `_emit_plan` refuses to accept for plan nodes.
+    direct_files = [
+        args_file,
+        plan_file,
+        model.params_file,
+        model.sources_file,
+        model.inputs_file,
+        model.rustc_env_file,
+        model.rustc_env_files_list,
+        toolchain.rustc,
+        toolchain.cargo,
+        cargo_mutants_tool,
+    ]
+    for optional in [ctx.file.mutants_config, ctx.file.in_diff, ctx.file.expected_survivors]:
+        if optional:
+            direct_files.append(optional)
+
+    # The staged runfiles tree the listed targets execute against is a mirror
+    # of *this* target's runfiles, so everything they need at runtime -- their
+    # `data`, their shared libraries, the wrapper's own helpers -- has to be
+    # reachable from here or it will be missing from the mirror.
+    target_runfiles = []
+    for target in ctx.attr.test_targets:
+        default_info = target[DefaultInfo]
+        executable = default_info.files_to_run.executable
+        if executable:
+            direct_files.append(executable)
+        if default_info.default_runfiles:
+            target_runfiles.append(default_info.default_runfiles)
 
     plan_inputs = [
         target[MutationCompilePlanInfo].inputs
         for target in [ctx.attr.crate] + ctx.attr.test_targets
         if MutationCompilePlanInfo in target
     ]
-    runfiles = ctx.runfiles(
-        files = runfiles_files,
-        transitive_files = depset(transitive = plan_inputs),
-    )
-    runfiles = runfiles.merge(ctx.attr._mutation_runner[DefaultInfo].default_runfiles)
-    runfiles = runfiles.merge(ctx.attr._cargo_mutants[DefaultInfo].default_runfiles)
     crate_default_info = ctx.attr.crate[DefaultInfo]
-    if crate_default_info.default_runfiles:
-        runfiles = runfiles.merge(crate_default_info.default_runfiles)
-    if crate_default_info.data_runfiles:
-        runfiles = runfiles.merge(crate_default_info.data_runfiles)
-
-    # The staged runfiles tree the listed targets execute against is a mirror
-    # of *this* target's runfiles, so everything they need at runtime -- their
-    # `data`, their shared libraries, the wrapper's own helpers -- has to be
-    # reachable from here or it will be missing from the mirror.
-    for target in ctx.attr.test_targets:
-        default_info = target[DefaultInfo]
-        executable = default_info.files_to_run.executable
-        if executable:
-            runfiles = runfiles.merge(ctx.runfiles(files = [executable]))
-        if default_info.default_runfiles:
-            runfiles = runfiles.merge(default_info.default_runfiles)
+    runfiles = ctx.runfiles(
+        files = direct_files,
+        transitive_files = depset(transitive = [model.compile_inputs] + plan_inputs),
+    ).merge_all([
+        ctx.attr._mutation_runner[DefaultInfo].default_runfiles,
+        ctx.attr._cargo_mutants[DefaultInfo].default_runfiles,
+    ] + [
+        r
+        for r in [crate_default_info.default_runfiles, crate_default_info.data_runfiles]
+        if r
+    ] + target_runfiles)
 
     return [
         DefaultInfo(
@@ -746,7 +756,6 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
             default = Label("//private:cargo_mutants"),
             executable = True,
             cfg = "exec",
-            allow_files = True,
         ),
         "_mutation_args_writer": attr.label(
             default = Label("//private:mutation_args_writer"),
@@ -760,7 +769,6 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
         ),
     } | RUSTC_ATTRS,
     test = True,
-    executable = True,
     fragments = ["cpp"],
     toolchains = [
         str(Label("@rules_rust//rust:toolchain_type")),

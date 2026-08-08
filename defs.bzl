@@ -128,6 +128,9 @@ rust_mutation_test(
 ---
 """
 
+# Aliased rather than loaded under its own name: Bazel does not re-export a
+# symbol a `.bzl` file merely loaded, so `load("//:defs.bzl", "rust_mutation_test")`
+# would not resolve without the assignment below.
 load(
     "//private:mutation_test.bzl",
     _rust_mutation_test = "rust_mutation_test",

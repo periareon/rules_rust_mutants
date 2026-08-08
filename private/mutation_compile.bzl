@@ -112,6 +112,13 @@ def with_fields(base, overrides):
     Returns:
         struct: `base` with `overrides` applied.
     """
+    # Deliberately reflective rather than an allowlist. `construct_arguments`
+    # reads `RUSTC_ATTRS` plus a handful of crate-level attributes off whatever
+    # struct it is handed, and which ones those are is rules_rust's business and
+    # changes between versions. An allowlist that fell behind would silently
+    # drop an attribute from the reconstructed command line -- mutants compiled
+    # with different flags than the real build -- which is exactly the failure
+    # this file exists to avoid. `dir()` cannot fall behind.
     fields = {name: getattr(base, name) for name in dir(base)}
     fields.update(overrides)
     return struct(**fields)
@@ -186,42 +193,50 @@ def rlocation_path(file, workspace_name):
         return file.short_path[len("../"):]
     return "{}/{}".format(workspace_name, file.short_path)
 
-def collect_root_prefixes(files):
-    """Collect the configuration roots that must be stripped from rustc args.
+def root_path(file):
+    """`Args.add_all(map_each = ...)` callback: the root to strip, or None.
+
+    A source file has an empty root and contributes no prefix; returning `None`
+    drops it from the expansion. Used lazily so that deriving the two or three
+    distinct configuration roots out of a compile closure never flattens that
+    closure at analysis time.
 
     Args:
-        files (list[File]): Files whose roots should be stripped.
+        file (File): A file whose configuration root may need stripping.
 
     Returns:
-        list[str]: Distinct, non-empty root paths.
+        str: The root path, or `None` for a source file.
     """
-    seen = {}
-    prefixes = []
-    for f in files:
-        root = f.root.path
-        if not root or root in seen:
-            continue
-        seen[root] = True
-        prefixes.append(root)
-    return prefixes
+    return file.root.path or None
 
-def dedupe_files(files):
-    """Deduplicate files by `short_path`, preserving order.
+def short_path(file):
+    """`Args.add_all(map_each = ...)` callback: the runfiles-relative path.
 
     Args:
-        files (list[File]): Files to deduplicate.
+        file (File): The file to name.
 
     Returns:
-        list[File]: The unique files.
+        str: `File.short_path`.
     """
-    seen = {}
-    unique_files = []
-    for f in files:
-        if f.short_path in seen:
-            continue
-        seen[f.short_path] = True
-        unique_files.append(f)
-    return unique_files
+    return file.short_path
+
+def path_list_args(ctx, files):
+    """One runfiles-relative path per line, expanded when the file is written.
+
+    `ctx.actions.write` accepts an `Args`, so the paths are formatted at
+    execution time rather than joined into one big string during analysis.
+
+    Args:
+        ctx (ctx): The rule or aspect context.
+        files (depset[File]|list[File]): The files to name.
+
+    Returns:
+        Args: Ready to hand to `ctx.actions.write`.
+    """
+    args = ctx.actions.args()
+    args.set_param_file_format("multiline")
+    args.add_all(files, map_each = short_path, uniquify = True)
+    return args
 
 def resolve_crate_info(target):
     """Resolve `CrateInfo` from a Rust target.
@@ -339,7 +354,7 @@ def build_mutation_test_crate(ctx, crate, toolchain, label):
         cfgs = getattr(crate, "cfgs", []),
     )
 
-def emit_rustc_params_file(ctx, name, rustc_flags, build_flags_files, compile_inputs, strip_prefixes, args_writer):
+def emit_rustc_params_file(ctx, name, rustc_flags, build_flags_files, compile_inputs, root_files, args_writer):
     """Materialize canonical rustc flags into a runtime-ready params file.
 
     The writer action expands Bazel-generated parameter files and appends
@@ -351,8 +366,10 @@ def emit_rustc_params_file(ctx, name, rustc_flags, build_flags_files, compile_in
         name (str): Base name for the generated file.
         rustc_flags (Args): Canonical rustc flags from `construct_arguments`.
         build_flags_files (depset[File]): Build-script rustc flag files.
-        compile_inputs (depset[File]): Inputs the writer must be able to read.
-        strip_prefixes (list[str]): Configuration roots to strip.
+        compile_inputs (depset[File]): Files whose configuration roots appear in
+            `rustc_flags` and therefore have to be stripped.
+        root_files (list[File]): Further files contributing a root, e.g. the
+            toolchain binaries.
         args_writer (FilesToRunProvider): The params writer executable.
 
     Returns:
@@ -363,14 +380,34 @@ def emit_rustc_params_file(ctx, name, rustc_flags, build_flags_files, compile_in
     writer_args = ctx.actions.args()
     writer_args.add("--output={}".format(params_file.path))
     writer_args.add("--crate-root-placeholder={}".format(CRATE_ROOT_PLACEHOLDER))
-    writer_args.add_all(strip_prefixes, format_each = "--strip-prefix=%s")
+
+    # `map_each` runs when the action does, so the compile closure is never
+    # flattened at analysis time just to recover the two or three distinct
+    # configuration roots in it. The writer sorts and dedupes what it gets, so
+    # the two expansions overlapping is harmless.
+    writer_args.add_all(
+        compile_inputs,
+        map_each = root_path,
+        uniquify = True,
+        format_each = "--strip-prefix=%s",
+    )
+    writer_args.add_all(
+        root_files,
+        map_each = root_path,
+        uniquify = True,
+        format_each = "--strip-prefix=%s",
+    )
     writer_args.add_all(build_flags_files, format_each = "--build-flags-file=%s")
     writer_args.add("--")
 
-    writer_inputs = depset(transitive = [compile_inputs, build_flags_files])
     ctx.actions.run(
         executable = args_writer,
-        inputs = writer_inputs,
+        # The writer opens only its own `@params` file -- which Bazel adds as an
+        # input for us -- and the build-flags files it is pointed at. Declaring
+        # the whole compile closure here instead would serialize every params
+        # action behind a full build of that closure, and invalidate every one
+        # of them on any edit anywhere in it.
+        inputs = build_flags_files,
         outputs = [params_file],
         arguments = [writer_args, rustc_flags],
         mnemonic = "RustMutationWriteParams",
@@ -504,17 +541,16 @@ def compile_model(
     if mutation_test_crate.root not in all_src_files:
         all_src_files.append(mutation_test_crate.root)
     src_files = [f for f in all_src_files if f.path.endswith(".rs")]
-    input_files = dedupe_files(all_src_files + mutation_test_crate.compile_data.to_list())
 
     sources_file = ctx.actions.declare_file(name + ".sources")
-    ctx.actions.write(
-        output = sources_file,
-        content = "\n".join([f.short_path for f in src_files]),
-    )
+    ctx.actions.write(sources_file, path_list_args(ctx, src_files))
     inputs_file = ctx.actions.declare_file(name + ".inputs")
     ctx.actions.write(
-        output = inputs_file,
-        content = "\n".join([f.short_path for f in input_files]),
+        inputs_file,
+        path_list_args(
+            ctx,
+            depset(all_src_files, transitive = [mutation_test_crate.compile_data]),
+        ),
     )
 
     # Persist rustc environment from canonical argument construction. This
@@ -531,22 +567,15 @@ def compile_model(
     # Build-script and crate rustc env files are loaded at runtime by the
     # runner to preserve rustc env parity with standard rules_rust actions.
     rustc_env_files_list = ctx.actions.declare_file(name + ".rustc_env_files")
-    ctx.actions.write(
-        output = rustc_env_files_list,
-        content = "\n".join([f.short_path for f in build_env_files]),
-    )
+    ctx.actions.write(rustc_env_files_list, path_list_args(ctx, build_env_files))
 
-    compile_inputs_list = compile_inputs.to_list()
-    strip_prefixes = collect_root_prefixes(
-        compile_inputs_list + [toolchain.rustc, toolchain.cargo],
-    )
     params_file = emit_rustc_params_file(
         ctx,
         name,
         rustc_args.rustc_flags,
         build_flags_files,
         compile_inputs,
-        strip_prefixes,
+        [toolchain.rustc, toolchain.cargo],
         args_writer,
     )
 
@@ -561,9 +590,6 @@ def compile_model(
         rustc_env_file = rustc_env_file,
         rustc_env_files_list = rustc_env_files_list,
         compile_inputs = compile_inputs,
-        compile_inputs_list = compile_inputs_list,
-        src_files = src_files,
-        input_files = input_files,
     )
 
 def node_compile_model(ctx, rule_attr, rule_file, rule_files, target, crate, args_writer):
@@ -673,12 +699,11 @@ def node_compile_model(ctx, rule_attr, rule_file, rule_files, target, crate, arg
     all_src_files = crate.srcs.to_list()
     if crate.root not in all_src_files:
         all_src_files.append(crate.root)
-    input_files = dedupe_files(all_src_files + crate.compile_data.to_list())
 
     inputs_file = ctx.actions.declare_file(name + ".inputs")
     ctx.actions.write(
-        output = inputs_file,
-        content = "\n".join([f.short_path for f in input_files]),
+        inputs_file,
+        path_list_args(ctx, depset(all_src_files, transitive = [crate.compile_data])),
     )
 
     rustc_env_file = ctx.actions.declare_file(name + ".rustc_env")
@@ -691,22 +716,15 @@ def node_compile_model(ctx, rule_attr, rule_file, rule_files, target, crate, arg
     )
 
     rustc_env_files_list = ctx.actions.declare_file(name + ".rustc_env_files")
-    ctx.actions.write(
-        output = rustc_env_files_list,
-        content = "\n".join([f.short_path for f in build_env_files]),
-    )
+    ctx.actions.write(rustc_env_files_list, path_list_args(ctx, build_env_files))
 
-    compile_inputs_list = compile_inputs.to_list()
-    strip_prefixes = collect_root_prefixes(
-        compile_inputs_list + [toolchain.rustc, toolchain.cargo],
-    )
     params_file = emit_rustc_params_file(
         ctx,
         name,
         rustc_args.rustc_flags,
         build_flags_files,
         compile_inputs,
-        strip_prefixes,
+        [toolchain.rustc, toolchain.cargo],
         args_writer,
     )
 

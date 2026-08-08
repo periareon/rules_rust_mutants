@@ -140,18 +140,20 @@ def _mutation_plan_aspect_impl(target, ctx):
         args_writer = ctx.executable._mutation_args_writer,
     )
 
+    # The path this artifact has in reconstructed rustc arguments. Any
+    # dependent's `--extern=<name>=<path>` names exactly this string, which is
+    # what lets the runner redirect it at a rebuilt artifact.
+    output_path = stripped_path(crate_info.output)
+
     node = struct(
         key = _node_key(crate_info),
         label = str(target.label),
         crate_name = crate_info.name,
         crate_type = crate_info.type,
         is_test = crate_info.is_test,
-        # The path this artifact has in reconstructed rustc arguments. Any
-        # dependent's `--extern=<name>=<path>` names exactly this string, which
-        # is what lets the runner redirect it at a rebuilt artifact.
-        output_path = stripped_path(crate_info.output),
+        output_path = output_path,
         output_basename = crate_info.output.basename,
-        output_dir = stripped_path(crate_info.output).rsplit("/", 1)[0] if "/" in stripped_path(crate_info.output) else "",
+        output_dir = output_path.rsplit("/", 1)[0] if "/" in output_path else "",
         # Where a consumer looks this artifact up at runtime. Substituting the
         # rebuilt artifact into the staged runfiles tree means writing a
         # symlink at exactly this path.
@@ -198,13 +200,13 @@ mutation_plan_aspect = aspect(
     implementation = _mutation_plan_aspect_impl,
     attr_aspects = _ASPECT_ATTRS,
     # Deliberately no `required_providers`: see the module docstring.
-    attrs = dict(RUSTC_ATTRS, **{
+    attrs = RUSTC_ATTRS | {
         "_mutation_args_writer": attr.label(
             default = Label("//private:mutation_args_writer"),
             executable = True,
             cfg = "exec",
         ),
-    }),
+    },
     fragments = ["cpp"],
     toolchains = [
         str(Label("@rules_rust//rust:toolchain_type")),
