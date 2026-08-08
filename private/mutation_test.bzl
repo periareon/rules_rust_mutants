@@ -758,11 +758,19 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                   "rule has no such attribute. It cannot force the harness back *on*, " +
                   "since a crate that says it has no libtest harness is the authority.",
         ),
+        # These two run at test time, as and inside the test binary, so they
+        # belong in the target configuration -- their flags should be the ones
+        # the test was configured with, not the ones build tools get.
+        # `_check_toolchain_can_run_what_it_builds` already rejects any
+        # configuration where exec and target differ, so nothing this rule
+        # supports changes shape; what changes is where the flags come from.
         "_cargo_mutants": attr.label(
             default = Label("//private:cargo_mutants"),
             executable = True,
-            cfg = "exec",
+            cfg = "target",
         ),
+        # This one really is a build tool: it runs during analysis-time actions
+        # to produce the params files.
         "_mutation_args_writer": attr.label(
             default = Label("//private:mutation_args_writer"),
             executable = True,
@@ -771,7 +779,7 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
         "_mutation_runner": attr.label(
             default = Label("//private:runner"),
             executable = True,
-            cfg = "exec",
+            cfg = "target",
         ),
     } | RUSTC_ATTRS,
     test = True,
@@ -872,9 +880,25 @@ def rust_mutation_test(name, expected_survivors = None, **kwargs):
             survive. Generates a `<name>.update` target that rewrites it.
         **kwargs: Passed through to the `rust_mutation_test` rule.
     """
+    caller_tags = list(kwargs.pop("tags", None) or [])
+
+    # Bazel's local scheduler budgets one core per test action. A target with
+    # `jobs` runs that many compiles and test binaries at once, so without
+    # declaring them it is scheduled alongside a full complement of other
+    # actions and they all contend -- which is the opposite of what raising
+    # `jobs` was for.
+    #
+    # `jobs = 0` means one worker per available core and has no number to
+    # declare here; it is already the caller saying they want the machine.
+    jobs = kwargs.get("jobs", 1)
+    test_tags = caller_tags
+    if type(jobs) == "int" and jobs > 1:
+        test_tags = caller_tags + ["cpu:{}".format(jobs)]
+
     _rust_mutation_test(
         name = name,
         expected_survivors = expected_survivors,
+        tags = test_tags,
         **kwargs
     )
 
@@ -904,10 +928,9 @@ def rust_mutation_test(name, expected_survivors = None, **kwargs):
             # target exists only to run it.
             testonly = True,
             source = "{}/{}".format(source_label.package, source_label.name) if source_label.package else source_label.name,
-            # A fresh list rather than the caller's: `+` on a list attribute
-            # read out of `kwargs` is fine, but reading it twice is not, and
-            # `kwargs.get("tags", [])` returns the caller's own list when it is
-            # the value that was passed.
-            tags = list(kwargs.get("tags") or []) + ["manual"],
+            # The caller's tags, not the test's: `cpu:N` describes what the
+            # campaign needs from Bazel's scheduler, and this target only runs
+            # it through `bazel run`.
+            tags = caller_tags + ["manual"],
             visibility = kwargs.get("visibility"),
         )

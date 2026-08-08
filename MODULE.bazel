@@ -8,8 +8,10 @@ module(
 bazel_dep(name = "rules_rust", version = "0.69.0")
 bazel_dep(name = "bazel_features", version = "1.32.0")
 bazel_dep(name = "bazel_skylib", version = "1.8.2")
-bazel_dep(name = "platforms", version = "1.0.0")
-bazel_dep(name = "rules_shell", version = "0.6.1")
+# Both are used only by `//test` and `//docs`; a consumer of this module
+# never loads either, so neither belongs in its dependency graph.
+bazel_dep(name = "platforms", version = "1.0.0", dev_dependency = True)
+bazel_dep(name = "rules_shell", version = "0.6.1", dev_dependency = True)
 
 rust_ext = use_extension("//:extensions.bzl", "rust_ext")
 use_repo(

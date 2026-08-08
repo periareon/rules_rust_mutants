@@ -134,6 +134,29 @@ report at all. Skipped mutants are listed in `not_run.txt` and are scored as
 neither caught nor missed — and they fail the target, since `not_run` is in the
 default `fail_on`. A target that cannot finish is not a target that passed.
 
+### The tradeoff this design makes
+
+A whole campaign is one Bazel test action. Every mutant is compiled and run by
+the runner inside that action, not by an action of its own.
+
+The cost is that none of that per-mutant work is visible to Bazel: it is not
+cached, not distributed to remote executors, and not incrementally invalidated.
+Change one line of the crate and the entire campaign re-runs from the baseline,
+even for mutants in files you did not touch. A per-mutant-action design would
+get all of that for free.
+
+What it buys is that the runner can compile and run a mutant the way the crate
+is really built. It reconstructs the rustc invocation from rules_rust's own
+argument pipeline, rebuilds every crate between the mutated one and the test
+binary, and substitutes the rebuilt artifacts into a staged runfiles tree — all
+of which needs a mutable working tree and a decision made at run time about
+which mutants exist. Enumeration itself is a subprocess whose output is not
+known until it has run.
+
+`shard_count` is the intended mitigation: each shard is a separate Bazel test
+action, so it caches independently, distributes, and re-runs on its own. Use it
+when a campaign is large enough that re-running all of it hurts.
+
 **Watch out for inherited sharding.** `TEST_SHARD_INDEX`, `TEST_TOTAL_SHARDS`
 and `TEST_SHARD_STATUS_FILE` reach child processes through the environment. If
 you invoke a mutation test from another test target that has its own

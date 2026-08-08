@@ -3,7 +3,12 @@ load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
 load("//3rdparty/crates:defs.bzl", "aliases", "all_crate_deps")
 
-package(default_visibility = ["//visibility:public"])
+# The rules load `//private:*.bzl` directly, so `.bzl` visibility (which is not
+# governed by this) still reaches consumers. What this covers is the targets --
+# the runner, cargo-mutants, the params writer -- which are implicit
+# dependencies of a rule defined in this package plus a handful of fixtures in
+# `//test` and `//docs`.
+package(default_visibility = ["//:__subpackages__"])
 
 # Kept in one place so the binary and its unit test cannot drift apart as the
 # runner grows modules.
@@ -86,6 +91,10 @@ rust_test(
 bzl_library(
     name = "bzl_lib",
     srcs = glob(["**/*.bzl"]),
+    # Stardoc in `//docs` is the consumer, and it is a subpackage; named
+    # explicitly because the generated reference is a published artifact and
+    # should not break silently if the package default narrows again.
+    visibility = ["//:__subpackages__"],
     deps = [
         "@rules_rust//rust:bzl_lib",
     ],

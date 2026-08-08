@@ -52,8 +52,13 @@ MutationCompilePlanInfo = provider(
 #
 # `crate`/`deps`/`proc_macro_deps` cover ordinary Rust edges. `test`/`exe`/
 # `services` cover test wrappers such as rules_itest's `service_test`, which
-# reach the real test binary through their own attributes. `actual` covers
-# `alias`, and `proto` covers generated-source rules.
+# reach the real test binary through their own attributes. `proto` covers
+# generated-source rules.
+#
+# Deliberately *not* `actual`: Bazel resolves an alias before applying an
+# aspect, so the aspect never visits an `alias` rule and following its `actual`
+# would be following an edge that is not there.
+# `//test:aliased_plan_mutation_test` is the fixture that says so.
 _ASPECT_ATTRS = [
     "crate",
     "deps",
@@ -61,7 +66,6 @@ _ASPECT_ATTRS = [
     "test",
     "exe",
     "services",
-    "actual",
     "proto",
 ]
 

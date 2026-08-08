@@ -181,6 +181,27 @@ rust_test(
     deps = [":chain_mid"],
 )
 
+# An `alias` between the mutation target and the test binary. Bazel resolves an
+# alias before an aspect is applied, so the aspect never visits the `alias` rule
+# itself -- this is what pins that, since the alternative (the aspect having to
+# follow an `actual` attribute) is indistinguishable from it while it works.
+alias(
+    name = "aliased_chain_top_test",
+    actual = ":chain_top_test",
+    # An alias to a test is itself a test target, and running `chain_top_test`
+    # twice under two names says nothing.
+    tags = ["manual"],
+)
+
+rust_mutation_test(
+    name = "aliased_plan_mutation_test",
+    size = "small",
+    crate = ":chain_leaf",
+    fail_on = [],
+    tags = ["manual"],
+    test_targets = [":aliased_chain_top_test"],
+)
+
 rust_mutation_test(
     name = "chain_plan_mutation_test",
     size = "small",
