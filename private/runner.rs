@@ -37,7 +37,7 @@ use plan::{Plan, Run};
 use process::{run_with_timeout, TimeoutOptions, Timeouts};
 use report::Output;
 use select::{DiffSelection, Shard, Sharding};
-use stage::{staged_relative, RunfilesSource, Stage};
+use stage::{RunfilesSource, SourceTree, Stage};
 
 /// Safety margin subtracted from Bazel's `TEST_TIMEOUT`.
 ///
@@ -667,16 +667,6 @@ fn render_compile_params(params: &[String], mutated_root: &Path) -> Vec<String> 
     rendered
 }
 
-fn read_input_files(input_paths: &[PathBuf]) -> Result<HashMap<PathBuf, Vec<u8>>, String> {
-    let mut input_files = HashMap::new();
-    for input_path in input_paths {
-        let bytes = fs::read(input_path)
-            .map_err(|e| format!("Failed to read input {}: {}", input_path.display(), e))?;
-        input_files.insert(input_path.clone(), bytes);
-    }
-    Ok(input_files)
-}
-
 fn preferred_temp_dir() -> PathBuf {
     std::env::var_os("TEST_TMPDIR")
         .or_else(|| std::env::var_os("TMPDIR"))
@@ -1242,22 +1232,39 @@ fn log_len(path: &Path) -> u64 {
     fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Everything the single-crate path resolves once for the whole campaign.
+///
+/// The staged trees, the params and the rustc environment are the same for
+/// every mutant; only the text of one source file changes.
+struct CrateExecution<'a> {
+    rustc: &'a Path,
+    params: &'a [String],
+    rustc_env: &'a HashMap<String, String>,
+    crate_root: &'a Path,
+    /// The crate's *package* directory, which is not in general the directory
+    /// holding its crate root.
+    manifest_dir: &'a Path,
+    test_args: &'a [String],
+    /// One staged tree per worker. A tree holds one mutant's sources at a time,
+    /// so parallel scenarios cannot share one.
+    trees: Vec<SourceTree>,
+}
+
 fn run_scenario(
-    rustc: &Path,
-    params: &[String],
-    rustc_env: &HashMap<String, String>,
-    crate_root: &Path,
-    manifest_dir: &Path,
-    input_files: &HashMap<PathBuf, Vec<u8>>,
+    exec: &CrateExecution<'_>,
+    worker: usize,
     mutation: Option<(&Path, &str)>,
     base_env: &HashMap<OsString, OsString>,
-    test_args: &[String],
     timeouts: Timeouts,
     log_path: &Path,
 ) -> Result<Vec<PhaseResult>, String> {
+    let tree = exec
+        .trees
+        .get(worker)
+        .ok_or_else(|| format!("No staged tree for worker {}", worker))?;
+
     if let Some((source_path, _)) = mutation {
-        if !input_files.contains_key(source_path) {
+        if !tree.contains(source_path) {
             return Err(format!(
                 "Mutation source {} was not present in input map",
                 source_path.display()
@@ -1265,92 +1272,72 @@ fn run_scenario(
         }
     }
 
-    let tmp_dir = create_unique_temp_dir()?;
+    tree.apply_mutation(mutation)?;
+    tree.clear_output()?;
 
-    // Write all compile-time inputs, substituting the targeted source when a
-    // mutation is active. `staged_relative` keeps a file from an external
-    // repository -- whose runfiles path starts `../` -- from being written
-    // outside the temp directory, while leaving every source's position
-    // relative to every other one unchanged.
-    for (input_path, content) in input_files {
-        let dest = tmp_dir.join(staged_relative(input_path));
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Failed to create dir: {}", e))?;
-        }
-        if let Some((mutation_path, mutated_source)) = mutation {
-            if input_path.as_path() == mutation_path {
-                fs::write(&dest, mutated_source.as_bytes())
-                    .map_err(|e| format!("Failed to write mutated source: {}", e))?;
-                continue;
-            }
-        }
-        fs::write(&dest, content).map_err(|e| format!("Failed to write input: {}", e))?;
+    let mut phases = Vec::new();
+    let mutated_root = tree.path(exec.crate_root);
+    let staged_manifest_dir = tree.path(exec.manifest_dir);
+    let compile_params = render_compile_params(exec.params, &mutated_root);
+
+    let mut compile_argv = vec![exec.rustc.display().to_string()];
+    compile_argv.extend(compile_params.iter().cloned());
+    compile_argv.push("-o".to_string());
+    compile_argv.push(tree.output.display().to_string());
+
+    let mut compile_cmd = Command::new(exec.rustc);
+    configure_command_env(&mut compile_cmd, base_env)
+        .args(&compile_params)
+        .arg("-o")
+        .arg(&tree.output)
+        .envs(exec.rustc_env)
+        // Last, deliberately: `rustc_env` carries the configured
+        // `CARGO_MANIFEST_DIR`, which points into the real execroot rather
+        // than into this scenario's copy of the sources.
+        .env("CARGO_MANIFEST_DIR", &staged_manifest_dir);
+
+    let build_offset = log_len(log_path);
+    let build_start = Instant::now();
+    let build_exit = run_with_timeout(&mut compile_cmd, timeouts.build, log_path)?;
+    phases.push(PhaseResult {
+        phase: Phase::Build,
+        duration: build_start.elapsed(),
+        process_status: build_exit,
+        argv: compile_argv,
+        output: read_log_from(log_path, build_offset),
+    });
+
+    if !build_exit.is_success() {
+        return Ok(phases);
     }
 
-    let result = (|| {
-        let mut phases = Vec::new();
-        let output_path = tmp_dir.join("test_binary");
-        let mutated_root = tmp_dir.join(staged_relative(crate_root));
-        // The crate's *package* directory inside the temp tree. Deriving it
-        // from the crate root's parent instead would resolve
-        // `CARGO_MANIFEST_DIR`-relative includes one level too deep for the
-        // conventional `src/lib.rs` layout.
-        let staged_manifest_dir = tmp_dir.join(staged_relative(manifest_dir));
-        let compile_params = render_compile_params(params, &mutated_root);
+    // The binary was removed before the build, so its absence now means rustc
+    // reported success and wrote nothing. Running the previous mutant's binary
+    // instead would score this one against the wrong code.
+    if !tree.output.exists() {
+        return Err(format!(
+            "The mutant compile reported success but produced no binary at {}.",
+            tree.output.display()
+        ));
+    }
 
-        let mut compile_argv = vec![rustc.display().to_string()];
-        compile_argv.extend(compile_params.iter().cloned());
-        compile_argv.push("-o".to_string());
-        compile_argv.push(output_path.display().to_string());
+    let mut test_argv = vec![tree.output.display().to_string()];
+    test_argv.extend(exec.test_args.iter().cloned());
+    let mut test_cmd = Command::new(&tree.output);
+    configure_command_env(&mut test_cmd, base_env).args(exec.test_args);
 
-        let mut compile_cmd = Command::new(rustc);
-        configure_command_env(&mut compile_cmd, base_env)
-            .args(&compile_params)
-            .arg("-o")
-            .arg(&output_path)
-            .envs(rustc_env)
-            // Last, deliberately: `rustc_env` carries the configured
-            // `CARGO_MANIFEST_DIR`, which points into the real execroot rather
-            // than into this scenario's copy of the sources.
-            .env("CARGO_MANIFEST_DIR", &staged_manifest_dir);
+    let test_offset = log_len(log_path);
+    let test_start = Instant::now();
+    let test_exit = run_with_timeout(&mut test_cmd, timeouts.test, log_path)?;
+    phases.push(PhaseResult {
+        phase: Phase::Test,
+        duration: test_start.elapsed(),
+        process_status: test_exit,
+        argv: test_argv,
+        output: read_log_from(log_path, test_offset),
+    });
 
-        let build_offset = log_len(log_path);
-        let build_start = Instant::now();
-        let build_exit = run_with_timeout(&mut compile_cmd, timeouts.build, log_path)?;
-        phases.push(PhaseResult {
-            phase: Phase::Build,
-            duration: build_start.elapsed(),
-            process_status: build_exit,
-            argv: compile_argv,
-            output: read_log_from(log_path, build_offset),
-        });
-
-        if !build_exit.is_success() {
-            return Ok(phases);
-        }
-
-        let mut test_argv = vec![output_path.display().to_string()];
-        test_argv.extend(test_args.iter().cloned());
-        let mut test_cmd = Command::new(&output_path);
-        configure_command_env(&mut test_cmd, base_env).args(test_args);
-
-        let test_offset = log_len(log_path);
-        let test_start = Instant::now();
-        let test_exit = run_with_timeout(&mut test_cmd, timeouts.test, log_path)?;
-        phases.push(PhaseResult {
-            phase: Phase::Test,
-            duration: test_start.elapsed(),
-            process_status: test_exit,
-            argv: test_argv,
-            output: read_log_from(log_path, test_offset),
-        });
-
-        Ok(phases)
-    })();
-
-    let _ = fs::remove_dir_all(&tmp_dir);
-
-    result
+    Ok(phases)
 }
 
 /// Everything a multi-node scenario needs, resolved once for the campaign.
@@ -1908,14 +1895,10 @@ fn run_plan_scenario(
         .get(worker)
         .ok_or_else(|| format!("No staged tree for worker {}", worker))?;
 
-    // Every mutable part of the stage is reset here rather than trusted to be
-    // clean, so one scenario cannot leak into the next.
-    for (source_path, content) in sources {
-        stage.write_source(source_path, content)?;
-    }
-    if let Some((source_path, mutated)) = mutation {
-        stage.write_source(source_path, mutated)?;
-    }
+    // Consecutive scenarios differ in one source file, so the stage is moved
+    // from the previous mutant's tree to this one's rather than restaged: the
+    // file the last scenario mutated goes back, and this one's is written.
+    stage.apply_mutation(sources, mutation)?;
     stage.clear_artifacts()?;
 
     let scenario_dir = stage.root.join("scenario");
@@ -2342,7 +2325,6 @@ fn run() -> i32 {
         sources.insert(src.clone(), content);
     }
 
-    let input_files = bail!(read_input_files(&input_paths));
     let rustc_env = bail!(load_rustc_env(&args));
     let subprocess_env = bail!(subprocess_base_env());
 
@@ -2418,16 +2400,36 @@ fn run() -> i32 {
         )));
     }
 
-    let execution = if plan.is_multi_node() {
-        Some(bail!(PlanExecution::prepare(
+    // Exactly one of the two paths is set up: the plan path rebuilds a graph
+    // and runs real test targets, the single-crate path compiles the crate's
+    // own test binary. Both stage one tree per worker, once for the campaign.
+    let mut execution = None;
+    let mut crate_execution = None;
+    if plan.is_multi_node() {
+        execution = Some(bail!(PlanExecution::prepare(
             &args.rustc,
             &plan,
             &scratch_root.0.join("stage"),
             workers,
-        )))
+        )));
     } else {
-        None
-    };
+        let mut trees = Vec::with_capacity(workers);
+        for worker in 0..workers {
+            trees.push(bail!(SourceTree::create(
+                &scratch_root.0.join(format!("tree{}", worker)),
+                &input_paths,
+            )));
+        }
+        crate_execution = Some(CrateExecution {
+            rustc: &args.rustc,
+            params: &params,
+            rustc_env: &rustc_env,
+            crate_root: &args.crate_root,
+            manifest_dir: &args.manifest_dir,
+            test_args: &args.test_args,
+            trees,
+        });
+    }
     let workspace = test_workspace(&cwd.clone().unwrap_or_default());
     let infra = bail!(InfraFailures::new(&args.infra_failure_patterns));
     let run_options = RunOptions {
@@ -2470,8 +2472,8 @@ fn run() -> i32 {
             };
             let log_path = output.scenario_log(index, label);
             let mutation = mutation.map(|m| (m.source_path.as_path(), m.mutated_source.as_str()));
-            match &execution {
-                Some(execution) => run_plan_scenario(
+            match (&execution, &crate_execution) {
+                (Some(execution), _) => run_plan_scenario(
                     execution,
                     worker,
                     &sources,
@@ -2480,19 +2482,15 @@ fn run() -> i32 {
                     timeouts,
                     &log_path,
                 ),
-                None => run_scenario(
-                    &args.rustc,
-                    &params,
-                    &rustc_env,
-                    &args.crate_root,
-                    &args.manifest_dir,
-                    &input_files,
+                (None, Some(crate_execution)) => run_scenario(
+                    crate_execution,
+                    worker,
                     mutation,
                     run_options.env(worker)?,
-                    &args.test_args,
                     timeouts,
                     &log_path,
                 ),
+                (None, None) => Err("no execution was prepared".to_string()),
             }
         },
     ) {

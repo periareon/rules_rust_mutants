@@ -26,9 +26,11 @@
 //! instead of using a runfiles library would test un-mutated code and report a
 //! survivor. The mirror keeps both views consistent.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 use crate::plan::Plan;
 
@@ -73,22 +75,242 @@ fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Symlink `target` at `at`, creating the parent directory if that is why it
+/// failed.
+///
+/// Optimistic on purpose. A runfiles mirror is one `link` per entry and a
+/// consumer's runfiles can be very large, so paying an unconditional
+/// `create_dir_all` plus an unconditional `remove_file` for every one of them
+/// costs two syscalls per file to handle cases that arise once per directory,
+/// or not at all in a tree being built for the first time.
 fn link(target: &Path, at: &Path) -> Result<(), String> {
-    if let Some(parent) = at.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
-    }
-    // Overwriting is normal: an overlay is rebuilt whenever the campaign is
-    // re-staged, and a stale link would point at the previous run's artifact.
-    let _ = fs::remove_file(at);
-    symlink(target, at).map_err(|e| {
+    let describe = |e: std::io::Error| {
         format!(
             "Failed to link {} -> {}: {}",
             at.display(),
             target.display(),
             e
         )
+    };
+
+    match symlink(target, at) {
+        Ok(()) => return Ok(()),
+        // Overwriting is normal: an overlay is rebuilt whenever the campaign
+        // is re-staged, and a stale link would point at the previous run's
+        // artifact.
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(at);
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if let Some(parent) = at.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
+            }
+        }
+        Err(e) => return Err(describe(e)),
+    }
+
+    // At most one retry is needed: the first arm leaves nothing at `at`, the
+    // second leaves its parent in place, and neither can produce the other's
+    // failure.
+    symlink(target, at).map_err(describe)
+}
+
+/// Copy one compile input into a staged tree, keeping its position in the tree.
+///
+/// `fs::copy` rather than reading into a buffer and writing it back out: the
+/// copy happens in the kernel, which can reflink it on a filesystem that
+/// supports that, and the file never passes through this process.
+///
+/// Deliberately *not* `fs::hard_link`. Every path staged here resolves through
+/// runfiles to a real file in the source tree or the output base, and a staged
+/// source is overwritten with the mutated text -- a hard link would send that
+/// write to the checked-in file instead of to the copy.
+fn copy_into(root: &Path, from: &Path, relative: &Path) -> Result<(), String> {
+    let dest = root.join(relative);
+    let describe = |e: std::io::Error| {
+        format!(
+            "Failed to stage {} as {}: {}",
+            from.display(),
+            dest.display(),
+            e
+        )
+    };
+
+    // Optimistic: the parent directory is missing only for the first file in
+    // it, so paying an unconditional `create_dir_all` per input would be a
+    // syscall each to handle one case per directory.
+    match fs::copy(from, &dest) {
+        Ok(_) => return make_writable(&dest),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(describe(e)),
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
+    }
+    // A second `NotFound` now means `from` is what is missing, and says so.
+    fs::copy(from, &dest).map_err(describe)?;
+    make_writable(&dest)
+}
+
+/// Make a staged file writable.
+///
+/// `fs::copy` carries the source's mode across, and a compile input is
+/// perfectly likely to be read-only: anything an external repository fetched,
+/// or any file Bazel generated. A staged source is rewritten with the mutated
+/// text and restored afterwards, so it has to be writable whatever the original
+/// was.
+fn make_writable(path: &Path) -> Result<(), String> {
+    let mut permissions = fs::metadata(path)
+        .map_err(|e| format!("Failed to stat staged file {}: {}", path.display(), e))?
+        .permissions();
+    if !permissions.readonly() {
+        return Ok(());
+    }
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    fs::set_permissions(path, permissions).map_err(|e| {
+        format!(
+            "Failed to make staged file {} writable: {}",
+            path.display(),
+            e
+        )
     })
+}
+
+/// The one staged file the previous scenario overwrote.
+///
+/// Consecutive scenarios differ in exactly one file, so restaging a crate's
+/// whole source set between mutants writes N files to change one of them. This
+/// remembers which file that was, so the next scenario can put that file back
+/// and leave the rest of the tree alone.
+///
+/// One per staged tree, because a tree belongs to a single worker and holds one
+/// mutant's sources at a time.
+pub struct LastMutated(Mutex<Option<PathBuf>>);
+
+impl LastMutated {
+    pub fn new() -> LastMutated {
+        LastMutated(Mutex::new(None))
+    }
+
+    /// Move the tree from the previous scenario's mutation to `target`'s.
+    ///
+    /// `restore` rewrites a file with its unmutated text; `write` installs the
+    /// new mutation.
+    pub fn swap<R, W>(&self, target: Option<&Path>, restore: R, write: W) -> Result<(), String>
+    where
+        R: FnOnce(&Path) -> Result<(), String>,
+        W: FnOnce(&Path) -> Result<(), String>,
+    {
+        let mut last = self
+            .0
+            .lock()
+            .expect("no scenario panics while holding a staged tree");
+
+        if let Some(previous) = last.take() {
+            // Restoring a file this scenario is about to overwrite anyway would
+            // be two writes saying the same thing.
+            if target != Some(previous.as_path()) {
+                restore(&previous)?;
+            }
+        }
+        if let Some(target) = target {
+            // Recorded before the write, not after: a write that fails partway
+            // still leaves a file that the next scenario has to put back.
+            *last = Some(target.to_path_buf());
+            write(target)?;
+        }
+        Ok(())
+    }
+}
+
+impl Default for LastMutated {
+    fn default() -> LastMutated {
+        LastMutated::new()
+    }
+}
+
+/// A per-worker copy of one crate's compile inputs.
+///
+/// What the single-crate path runs in. It used to write every compile input
+/// into a fresh temp directory for each mutant and delete the directory
+/// afterwards -- the whole crate copied out and thrown away per mutant, to
+/// change one file in it. The tree is now staged once per worker and only the
+/// mutated file moves.
+pub struct SourceTree {
+    pub root: PathBuf,
+    /// Where rustc is told to put the test binary.
+    pub output: PathBuf,
+    /// The inputs staged here, in the cwd-relative spelling the mutants use.
+    staged: HashSet<PathBuf>,
+    last_mutated: LastMutated,
+}
+
+impl SourceTree {
+    pub fn create(root: &Path, inputs: &[PathBuf]) -> Result<SourceTree, String> {
+        fs::create_dir_all(root)
+            .map_err(|e| format!("Failed to create {}: {}", root.display(), e))?;
+
+        let mut staged = HashSet::new();
+        for input in inputs {
+            if !staged.insert(input.clone()) {
+                continue;
+            }
+            // `staged_relative` keeps a file from an external repository --
+            // whose runfiles path starts `../` -- from being written outside
+            // the tree, while leaving every source's position relative to every
+            // other one unchanged.
+            copy_into(root, input, &staged_relative(input))?;
+        }
+
+        Ok(SourceTree {
+            root: root.to_path_buf(),
+            output: root.join("test_binary"),
+            staged,
+            last_mutated: LastMutated::new(),
+        })
+    }
+
+    /// Where a compile input lives inside the tree.
+    pub fn path(&self, relative: &Path) -> PathBuf {
+        self.root.join(staged_relative(relative))
+    }
+
+    pub fn contains(&self, path: &Path) -> bool {
+        self.staged.contains(path)
+    }
+
+    /// Point the staged sources at one mutant, or back at the original tree.
+    pub fn apply_mutation(&self, mutation: Option<(&Path, &str)>) -> Result<(), String> {
+        self.last_mutated.swap(
+            mutation.map(|(path, _)| path),
+            |previous| copy_into(&self.root, previous, &staged_relative(previous)),
+            |path| {
+                let (_, mutated) = mutation.expect("a target to write implies a mutation");
+                fs::write(self.path(path), mutated).map_err(|e| {
+                    format!("Failed to write mutated source {}: {}", path.display(), e)
+                })
+            },
+        )
+    }
+
+    /// Remove the previous scenario's binary.
+    ///
+    /// A rustc crash that leaves it in place would otherwise have the next
+    /// scenario run -- and score -- the wrong code.
+    pub fn clear_output(&self) -> Result<(), String> {
+        match fs::remove_file(&self.output) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!(
+                "Failed to remove stale test binary {}: {}",
+                self.output.display(),
+                e
+            )),
+        }
+    }
 }
 
 /// A prefix tree of the runfiles entries that must be substituted.
@@ -208,6 +430,10 @@ fn stage_runfiles_from_manifest(
 
     let _ = fs::remove_dir_all(dest);
     let mut staged_lines = Vec::new();
+    // Which rlocation paths the manifest already covered. Rescanning the lines
+    // for each substitution instead would be quadratic in the size of a
+    // consumer's runfiles, which is the one thing here that is not small.
+    let mut staged: HashSet<&str> = HashSet::new();
     for line in content.lines() {
         let line = line.trim_end_matches('\r');
         if line.is_empty() {
@@ -221,16 +447,14 @@ fn stage_runfiles_from_manifest(
             .cloned()
             .unwrap_or_else(|| PathBuf::from(original));
         link(&target, &dest.join(rlocation_path))?;
+        staged.insert(rlocation_path);
         staged_lines.push(format!("{} {}", rlocation_path, target.display()));
     }
 
     // Entries the manifest did not mention at all, e.g. an artifact that is
     // only reachable through the rebuild plan.
     for (rlocation_path, target) in substitutions {
-        if !staged_lines
-            .iter()
-            .any(|line| line.starts_with(&format!("{} ", rlocation_path)))
-        {
+        if !staged.contains(rlocation_path.as_str()) {
             link(target, &dest.join(rlocation_path))?;
             staged_lines.push(format!("{} {}", rlocation_path, target.display()));
         }
@@ -276,6 +500,7 @@ pub struct Stage {
     /// `output_rlocation_path` -> absolute rebuilt artifact.
     substitutions: BTreeMap<String, PathBuf>,
     pub runfiles: StagedRunfiles,
+    last_mutated: LastMutated,
 }
 
 impl Stage {
@@ -329,6 +554,7 @@ impl Stage {
                 workspace_dir: PathBuf::new(),
                 manifest: None,
             },
+            last_mutated: LastMutated::new(),
         };
 
         stage.stage_sources(plan, cwd)?;
@@ -390,21 +616,10 @@ impl Stage {
                 if !staged.insert(relative.clone()) {
                     continue;
                 }
-                self.copy_into_src(&cwd.join(input), &relative)?;
+                copy_into(&self.src, &cwd.join(input), &relative)?;
             }
         }
         Ok(())
-    }
-
-    fn copy_into_src(&self, from: &Path, relative: &Path) -> Result<(), String> {
-        let dest = self.src.join(relative);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
-        }
-        let bytes = fs::read(from)
-            .map_err(|e| format!("Failed to read compile input {}: {}", from.display(), e))?;
-        fs::write(&dest, bytes).map_err(|e| format!("Failed to stage {}: {}", dest.display(), e))
     }
 
     /// One complete symlink mirror per directory holding a rebuilt artifact.
@@ -457,6 +672,33 @@ does not cover the crate being mutated",
             .map_err(|e| format!("Failed to write staged source {}: {}", dest.display(), e))
     }
 
+    /// Point the staged sources at one mutant, or back at the original tree.
+    ///
+    /// `sources` is the mutated crate's unmutated text, which is what a file
+    /// the *previous* scenario mutated has to be rewritten with.
+    pub fn apply_mutation(
+        &self,
+        sources: &HashMap<PathBuf, String>,
+        mutation: Option<(&Path, &str)>,
+    ) -> Result<(), String> {
+        self.last_mutated.swap(
+            mutation.map(|(path, _)| path),
+            |previous| {
+                let original = sources.get(previous).ok_or_else(|| {
+                    format!(
+                        "No unmutated text for {}, which the previous scenario mutated",
+                        previous.display()
+                    )
+                })?;
+                self.write_source(previous, original)
+            },
+            |path| {
+                let (_, mutated) = mutation.expect("a target to write implies a mutation");
+                self.write_source(path, mutated)
+            },
+        )
+    }
+
     /// Remove every rebuilt artifact.
     ///
     /// A rustc crash that leaves the previous mutant's artifact in place would
@@ -465,7 +707,7 @@ does not cover the crate being mutated",
         for output in &self.outputs {
             match fs::remove_file(output) {
                 Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => {
                     return Err(format!(
                         "Failed to remove stale artifact {}: {}",
@@ -473,12 +715,6 @@ does not cover the crate being mutated",
                         e
                     ));
                 }
-            }
-            if output.exists() {
-                return Err(format!(
-                    "Stale artifact {} still exists after removal",
-                    output.display()
-                ));
             }
         }
         Ok(())
@@ -592,6 +828,7 @@ mod tests {
                 workspace_dir: PathBuf::new(),
                 manifest: None,
             },
+            last_mutated: LastMutated::new(),
         }
     }
 
