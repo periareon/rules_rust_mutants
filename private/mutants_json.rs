@@ -145,12 +145,15 @@ pub fn rewrite_diff_paths(diff: &str, basename: &str, source_path: &str) -> Stri
     out
 }
 
-fn parse_hunk_old_start(line: &str) -> Option<usize> {
+/// The line number one side of a hunk header starts at.
+///
+/// `@@ -old,count +new,count @@ optional context`: `marker` picks the side,
+/// `'-'` for the original file and `'+'` for the new one.
+pub fn parse_hunk_start(line: &str, marker: char) -> Option<usize> {
     let at = line.find("@@")?;
     let rest = &line[at + 2..];
-    let dash = rest.find('-')?;
-    let after_dash = &rest[dash + 1..];
-    let digits: String = after_dash
+    let sign = rest.find(marker)?;
+    let digits: String = rest[sign + marker.len_utf8()..]
         .chars()
         .take_while(|c| c.is_ascii_digit())
         .collect();
@@ -164,15 +167,18 @@ fn strip_trailing_newline(line: &str) -> &str {
     line.strip_suffix('\n').unwrap_or(line)
 }
 
-/// Apply a unified diff to `original`.
+/// Apply a unified diff to a source file.
 ///
 /// This is our own reimplementation because cargo-mutants only hands us the
 /// diff, not the mutated text (upstream issue: expose `mutated_code` in the
 /// JSON). Applying a diff to the wrong place would silently test something
 /// other than the reported mutant, so callers should pair this with
 /// [`verify_mutation_confined`].
-pub fn apply_unified_diff(original: &str, diff: &str) -> Result<String, String> {
-    let original_lines: Vec<&str> = original.split_inclusive('\n').collect();
+///
+/// `original_lines` is `split_inclusive('\n')` over the source, taken as an
+/// argument rather than computed here: one source file yields many mutants and
+/// the split is the same for all of them.
+pub fn apply_unified_diff(original_lines: &[&str], diff: &str) -> Result<String, String> {
     let mut output = String::new();
     let mut original_index = 0usize;
 
@@ -188,7 +194,7 @@ pub fn apply_unified_diff(original: &str, diff: &str) -> Result<String, String> 
         }
 
         saw_hunk = true;
-        let old_start = parse_hunk_old_start(line)
+        let old_start = parse_hunk_start(line, '-')
             .ok_or_else(|| format!("Invalid unified diff hunk header: {}", line))?;
         let target_index = old_start.saturating_sub(1);
 
@@ -264,8 +270,11 @@ pub fn apply_unified_diff(original: &str, diff: &str) -> Result<String, String> 
 /// A violation means we patched the wrong region — which would score a mutant
 /// that is not the one being reported — so it is an infrastructure error, not
 /// a survivor.
+///
+/// `original_lines` is `lines()` over the source, hoisted out for the same
+/// reason as in [`apply_unified_diff`].
 pub fn verify_mutation_confined(
-    original: &str,
+    original_lines: &[&str],
     mutated: &str,
     start_line: usize,
     end_line: usize,
@@ -277,7 +286,6 @@ pub fn verify_mutation_confined(
         ));
     }
 
-    let original_lines: Vec<&str> = original.lines().collect();
     let mutated_lines: Vec<&str> = mutated.lines().collect();
 
     if end_line > original_lines.len() {
@@ -454,11 +462,31 @@ mod tests {
         assert!(rewritten.contains("+++ replace add -> i32 with 0\n"));
     }
 
+    /// The two line splits the enumeration loop hoists out, for tests that
+    /// would rather write the source as one string.
+    fn apply(original: &str, diff: &str) -> Result<String, String> {
+        apply_unified_diff(&original.split_inclusive('\n').collect::<Vec<_>>(), diff)
+    }
+
+    fn confined(
+        original: &str,
+        mutated: &str,
+        start_line: usize,
+        end_line: usize,
+    ) -> Result<(), String> {
+        verify_mutation_confined(
+            &original.lines().collect::<Vec<_>>(),
+            mutated,
+            start_line,
+            end_line,
+        )
+    }
+
     #[test]
     fn applies_a_replacement_diff() {
         let original = "fn f(x: i32) -> bool { x > 0 }\n";
         let diff = "--- a\n+++ b\n@@ -1,1 +1,1 @@\n-fn f(x: i32) -> bool { x > 0 }\n+fn f(x: i32) -> bool { x <= 0 }\n";
-        let mutated = apply_unified_diff(original, diff).expect("diff should apply");
+        let mutated = apply(original, diff).expect("diff should apply");
         assert_eq!(mutated, "fn f(x: i32) -> bool { x <= 0 }\n");
     }
 
@@ -466,29 +494,29 @@ mod tests {
     fn confinement_accepts_a_same_size_edit() {
         let original = "a\nb\nc\n";
         let mutated = "a\nB\nc\n";
-        verify_mutation_confined(original, mutated, 2, 2).expect("edit is inside the span");
+        confined(original, mutated, 2, 2).expect("edit is inside the span");
     }
 
     #[test]
     fn confinement_accepts_a_growing_span() {
         let original = "a\nb\nc\n";
         let mutated = "a\nB\nB2\nc\n";
-        verify_mutation_confined(original, mutated, 2, 2).expect("growth inside the span is fine");
+        confined(original, mutated, 2, 2).expect("growth inside the span is fine");
     }
 
     #[test]
     fn confinement_accepts_a_shrinking_span() {
         let original = "a\nb\nb2\nc\n";
         let mutated = "a\nB\nc\n";
-        verify_mutation_confined(original, mutated, 2, 3).expect("shrink inside the span is fine");
+        confined(original, mutated, 2, 3).expect("shrink inside the span is fine");
     }
 
     #[test]
     fn confinement_rejects_an_edit_before_the_span() {
         let original = "a\nb\nc\n";
         let mutated = "A\nb\nc\n";
-        let err = verify_mutation_confined(original, mutated, 2, 2)
-            .expect_err("an edit above the span must be rejected");
+        let err =
+            confined(original, mutated, 2, 2).expect_err("an edit above the span must be rejected");
         assert!(err.contains("before the reported span"), "{}", err);
     }
 
@@ -496,15 +524,14 @@ mod tests {
     fn confinement_rejects_an_edit_after_the_span() {
         let original = "a\nb\nc\n";
         let mutated = "a\nB\nC\n";
-        let err = verify_mutation_confined(original, mutated, 2, 2)
-            .expect_err("an edit below the span must be rejected");
+        let err =
+            confined(original, mutated, 2, 2).expect_err("an edit below the span must be rejected");
         assert!(err.contains("after the reported span"), "{}", err);
     }
 
     #[test]
     fn confinement_rejects_a_span_past_the_end_of_the_file() {
-        let err = verify_mutation_confined("a\n", "a\n", 5, 6)
-            .expect_err("a span past EOF must be rejected");
+        let err = confined("a\n", "a\n", 5, 6).expect_err("a span past EOF must be rejected");
         assert!(err.contains("but the source has"), "{}", err);
     }
 
@@ -512,9 +539,8 @@ mod tests {
     fn applied_sample_diff_is_confined_to_its_span() {
         let original = "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n";
         let mutants = parse_mutants_json(SAMPLE).expect("sample should parse");
-        let mutated =
-            apply_unified_diff(original, &mutants[0].diff).expect("sample diff should apply");
-        verify_mutation_confined(
+        let mutated = apply(original, &mutants[0].diff).expect("sample diff should apply");
+        confined(
             original,
             &mutated,
             mutants[0].span_start_line,

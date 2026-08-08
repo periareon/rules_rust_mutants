@@ -21,7 +21,7 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use glob::{build_glob_set, filter_paths};
@@ -30,14 +30,14 @@ use mutants_json::{
     unlocated_name, verify_mutation_confined,
 };
 use outcome::{
-    Exit, ExitCode, LabOutcome, Mutant, Phase, PhaseResult, Scenario, ScenarioOutcome,
-    SummaryOutcome,
+    captured_output, Exit, ExitCode, LabOutcome, Mutant, Phase, PhaseResult, Scenario,
+    ScenarioOutcome, SummaryOutcome,
 };
 use plan::{Plan, Run};
 use process::{run_with_timeout, TimeoutOptions, Timeouts};
 use report::Output;
 use select::{DiffSelection, Shard, Sharding};
-use stage::{RunfilesSource, SourceTree, Stage};
+use stage::{crate_root_param, RunfilesSource, SourceTree, Stage};
 
 /// Safety margin subtracted from Bazel's `TEST_TIMEOUT`.
 ///
@@ -656,15 +656,10 @@ fn load_rustc_params(params_file: &Path) -> Result<Vec<String>, String> {
 }
 
 fn render_compile_params(params: &[String], mutated_root: &Path) -> Vec<String> {
-    let mut rendered = Vec::with_capacity(params.len());
-    for param in params {
-        if param == CRATE_ROOT_PLACEHOLDER {
-            rendered.push(mutated_root.display().to_string());
-        } else {
-            rendered.push(param.clone());
-        }
-    }
-    rendered
+    params
+        .iter()
+        .map(|param| crate_root_param(param, mutated_root).unwrap_or_else(|| param.clone()))
+        .collect()
 }
 
 fn preferred_temp_dir() -> PathBuf {
@@ -707,8 +702,65 @@ struct TempDirGuard(PathBuf);
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
+        // Bazel deletes `TEST_TMPDIR` itself once the test action finishes, and
+        // what is under here is several full copies of the crate plus a symlink
+        // mirror of the consumer's runfiles per worker. Walking all of that to
+        // unlink every entry is work Bazel is about to redo.
+        if let Some(test_tmpdir) = std::env::var_os("TEST_TMPDIR") {
+            if self.0.starts_with(PathBuf::from(test_tmpdir)) {
+                return;
+            }
+        }
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// The variables a child finds its scratch space through.
+const SCRATCH_ENV_VARS: &[&str] = &["TEST_TMPDIR", "HOME", "TMPDIR", "TMP", "TEMP"];
+
+/// Point every scratch variable at `dir`, creating it.
+///
+/// Three kinds of child need this and none of them may share with another: the
+/// campaign's own subprocesses, one per `jobs` worker, and each execution of a
+/// `test_targets` entry. Two workers sharing a `HOME` share a cargo registry
+/// lock; two `test_targets` executions sharing one clobber each other's XML
+/// report and undeclared outputs.
+///
+/// `cargo_home` is `None` for a `test_targets` entry, deliberately: a wrapped
+/// Bazel test is not a cargo invocation, so it keeps the isolated `CARGO_HOME`
+/// its worker already set rather than getting an empty directory of its own.
+/// `//test:poisoned_cargo_home_support_test` is what pins that the ambient one
+/// never reaches any of them.
+fn point_scratch_env_at(
+    env: &mut HashMap<OsString, OsString>,
+    dir: &Path,
+    cargo_home: Option<&Path>,
+) -> Result<(), String> {
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("Failed to create scratch dir {}: {}", dir.display(), e))?;
+
+    let scratch = dir.to_path_buf().into_os_string();
+    for key in SCRATCH_ENV_VARS {
+        env.insert(OsString::from(*key), scratch.clone());
+    }
+    if cfg!(windows) {
+        env.insert(OsString::from("USERPROFILE"), scratch);
+    }
+
+    if let Some(cargo_home) = cargo_home {
+        fs::create_dir_all(cargo_home).map_err(|e| {
+            format!(
+                "Failed to create isolated cargo home {}: {}",
+                cargo_home.display(),
+                e
+            )
+        })?;
+        env.insert(
+            OsString::from("CARGO_HOME"),
+            cargo_home.to_path_buf().into_os_string(),
+        );
+    }
+    Ok(())
 }
 
 fn subprocess_base_env() -> Result<HashMap<OsString, OsString>, String> {
@@ -720,32 +772,9 @@ fn subprocess_base_env() -> Result<HashMap<OsString, OsString>, String> {
     }
 
     if let Some(test_tmpdir) = std::env::var_os("TEST_TMPDIR") {
-        let test_tmpdir_path = PathBuf::from(&test_tmpdir);
-        fs::create_dir_all(&test_tmpdir_path).map_err(|e| {
-            format!(
-                "Failed to create TEST_TMPDIR {}: {}",
-                test_tmpdir_path.display(),
-                e
-            )
-        })?;
-
-        env.insert(OsString::from("HOME"), test_tmpdir.clone());
-        env.insert(OsString::from("TMPDIR"), test_tmpdir.clone());
-        env.insert(OsString::from("TMP"), test_tmpdir.clone());
-        env.insert(OsString::from("TEMP"), test_tmpdir.clone());
-        if cfg!(windows) {
-            env.insert(OsString::from("USERPROFILE"), test_tmpdir.clone());
-        }
-
-        let cargo_home = test_tmpdir_path.join("cargo-home");
-        fs::create_dir_all(&cargo_home).map_err(|e| {
-            format!(
-                "Failed to create isolated cargo home {}: {}",
-                cargo_home.display(),
-                e
-            )
-        })?;
-        env.insert(OsString::from("CARGO_HOME"), cargo_home.into_os_string());
+        let test_tmpdir = PathBuf::from(test_tmpdir);
+        let cargo_home = test_tmpdir.join("cargo-home");
+        point_scratch_env_at(&mut env, &test_tmpdir, Some(&cargo_home))?;
     }
 
     Ok(env)
@@ -763,19 +792,7 @@ fn worker_env(
 ) -> Result<HashMap<OsString, OsString>, String> {
     let mut env = base.clone();
     let cargo_home = scratch.join("cargo-home");
-    for dir in [scratch, &cargo_home] {
-        fs::create_dir_all(dir)
-            .map_err(|e| format!("Failed to create {}: {}", dir.display(), e))?;
-    }
-
-    let scratch = scratch.to_path_buf().into_os_string();
-    for key in ["TEST_TMPDIR", "HOME", "TMPDIR", "TMP", "TEMP"] {
-        env.insert(OsString::from(key), scratch.clone());
-    }
-    if cfg!(windows) {
-        env.insert(OsString::from("USERPROFILE"), scratch);
-    }
-    env.insert(OsString::from("CARGO_HOME"), cargo_home.into_os_string());
+    point_scratch_env_at(&mut env, scratch, Some(&cargo_home))?;
     Ok(env)
 }
 
@@ -803,7 +820,7 @@ fn cargo_mutants_available(cargo_mutants: &Path, base_env: &HashMap<OsString, Os
 }
 
 /// Workspace-relative path as a string, for names and reports.
-fn display_path(path: &Path) -> String {
+pub fn display_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
@@ -867,7 +884,7 @@ impl Filters<'_> {
 
 /// Where one enumeration worker leaves one source file's mutants, or the error
 /// that stopped it.
-type EnumerationSlot = Mutex<Option<Result<Vec<Mutant>, String>>>;
+type EnumerationSlot = Mutex<Option<Result<Vec<Arc<Mutant>>, String>>>;
 
 /// Enumerate one source file's mutants with its own cargo-mutants process.
 fn enumerate_source(
@@ -878,7 +895,7 @@ fn enumerate_source(
     mutants_config: Option<&Path>,
     filters: &Filters<'_>,
     base_env: &HashMap<OsString, OsString>,
-) -> Result<Vec<Mutant>, String> {
+) -> Result<Vec<Arc<Mutant>>, String> {
     let mut command = Command::new(cargo_mutants);
     configure_command_env(&mut command, base_env)
         .env("CARGO", cargo)
@@ -914,6 +931,11 @@ fn enumerate_source(
 
     let display = display_path(source_path);
     let file_basename = basename(source_path);
+    // The same two splits of the same source text for every mutant in this
+    // file, so they are taken once here rather than inside the loop.
+    let diff_lines: Vec<&str> = source.split_inclusive('\n').collect();
+    let source_lines: Vec<&str> = source.lines().collect();
+
     let mut mutants = Vec::with_capacity(raw_mutants.len());
     for raw in raw_mutants {
         // cargo-mutants reports paths relative to the mutated file's own
@@ -922,7 +944,7 @@ fn enumerate_source(
         let unlocated = unlocated_name(&name, &display, raw.span_start_line, raw.span_start_column);
         let diff = rewrite_diff_paths(&raw.diff, &file_basename, &display);
 
-        let mutated_source = apply_unified_diff(source, &raw.diff).map_err(|e| {
+        let mutated_source = apply_unified_diff(&diff_lines, &raw.diff).map_err(|e| {
             format!(
                 "Failed to apply cargo-mutants diff for {} ({}): {}",
                 source_path.display(),
@@ -934,7 +956,7 @@ fn enumerate_source(
         // Guard against patching the wrong region: that would score a
         // mutant other than the one being reported.
         verify_mutation_confined(
-            source,
+            &source_lines,
             &mutated_source,
             raw.span_start_line,
             raw.span_end_line,
@@ -947,7 +969,7 @@ fn enumerate_source(
             .unwrap_or(&unlocated)
             .to_string();
 
-        mutants.push(Mutant {
+        mutants.push(Arc::new(Mutant {
             source_path: source_path.to_path_buf(),
             name,
             unlocated_name: unlocated,
@@ -959,7 +981,7 @@ fn enumerate_source(
             description,
             mutated_source,
             diff,
-        });
+        }));
     }
 
     Ok(mutants)
@@ -973,7 +995,7 @@ fn collect_mutants_with_cargo_mutants(
     sources: &HashMap<PathBuf, String>,
     base_env: &HashMap<OsString, OsString>,
     jobs: usize,
-) -> Result<Vec<Mutant>, String> {
+) -> Result<Vec<Arc<Mutant>>, String> {
     let mut source_paths: Vec<PathBuf> = sources.keys().cloned().collect();
     source_paths.sort();
 
@@ -1052,7 +1074,7 @@ fn collect_mutants(
     filters: &Filters<'_>,
     base_env: &HashMap<OsString, OsString>,
     jobs: usize,
-) -> Result<Vec<Mutant>, String> {
+) -> Result<Vec<Arc<Mutant>>, String> {
     if !cargo_mutants_available(cargo_mutants, base_env) {
         return Err(format!(
             "cargo-mutants executable was not available from '{}'.",
@@ -1135,7 +1157,7 @@ struct CampaignOutput {
     lab: LabOutcome,
     /// Mutants skipped because Bazel's test deadline was approaching. These
     /// are neither caught nor missed; reporting them as either would be a lie.
-    not_run: Vec<Mutant>,
+    not_run: Vec<Arc<Mutant>>,
 }
 
 /// How much time to keep in reserve before starting another scenario.
@@ -1152,7 +1174,7 @@ fn scenario_reserve(baseline: &ScenarioOutcome) -> Duration {
 type ScenarioSlot = Mutex<Option<Result<Vec<PhaseResult>, String>>>;
 
 fn run_mutation_campaign<F>(
-    mutants: &[Mutant],
+    mutants: &[Arc<Mutant>],
     timeout_options: &TimeoutOptions,
     deadline: Option<Instant>,
     jobs: usize,
@@ -1228,7 +1250,12 @@ tests are not `#[test]` functions and it needs `use_libtest_harness = False`."
                     break;
                 }
 
-                let result = execute(Some(&mutants[index]), index + 1, mutant_timeouts, worker);
+                let result = execute(
+                    Some(mutants[index].as_ref()),
+                    index + 1,
+                    mutant_timeouts,
+                    worker,
+                );
                 if result.is_err() {
                     stop.store(true, Ordering::Relaxed);
                 }
@@ -1251,7 +1278,7 @@ tests are not `#[test]` functions and it needs `use_libtest_harness = False`."
             .take();
         match result {
             Some(Ok(phases)) => lab.add(ScenarioOutcome::new(
-                Scenario::Mutant(mutants[index].clone()),
+                Scenario::Mutant(Arc::clone(&mutants[index])),
                 phases,
             )),
             Some(Err(e)) if failure.is_none() => {
@@ -1261,7 +1288,7 @@ tests are not `#[test]` functions and it needs `use_libtest_harness = False`."
                 ));
             }
             Some(Err(_)) => {}
-            None => not_run.push(mutants[index].clone()),
+            None => not_run.push(Arc::clone(&mutants[index])),
         }
     }
     if let Some(failure) = failure {
@@ -1305,16 +1332,25 @@ fn log_len(path: &Path) -> u64 {
 /// every mutant; only the text of one source file changes.
 struct CrateExecution<'a> {
     rustc: &'a Path,
-    params: &'a [String],
     rustc_env: &'a HashMap<String, String>,
-    crate_root: &'a Path,
-    /// The crate's *package* directory, which is not in general the directory
-    /// holding its crate root.
-    manifest_dir: &'a Path,
     test_args: &'a [String],
-    /// One staged tree per worker. A tree holds one mutant's sources at a time,
-    /// so parallel scenarios cannot share one.
-    trees: Vec<SourceTree>,
+    /// One staged tree per worker, with its compile invocation resolved against
+    /// it. A tree holds one mutant's sources at a time, so parallel scenarios
+    /// cannot share one.
+    workers: Vec<CrateWorker>,
+}
+
+/// One worker's tree and the rustc invocation against it.
+///
+/// Both are a function of the worker alone, and the campaign uses them once per
+/// mutant.
+struct CrateWorker {
+    tree: SourceTree,
+    /// Params with the crate root already pointed into this worker's tree.
+    params: Vec<String>,
+    /// `CARGO_MANIFEST_DIR` inside the staged sources: the crate's *package*
+    /// directory, which is not in general the directory holding its crate root.
+    manifest_dir: PathBuf,
 }
 
 fn run_scenario(
@@ -1325,8 +1361,12 @@ fn run_scenario(
     timeouts: Timeouts,
     log_path: &Path,
 ) -> Result<Vec<PhaseResult>, String> {
-    let tree = exec
-        .trees
+    let CrateWorker {
+        tree,
+        params,
+        manifest_dir,
+    } = exec
+        .workers
         .get(worker)
         .ok_or_else(|| format!("No staged tree for worker {}", worker))?;
 
@@ -1343,25 +1383,21 @@ fn run_scenario(
     tree.clear_output()?;
 
     let mut phases = Vec::new();
-    let mutated_root = tree.path(exec.crate_root);
-    let staged_manifest_dir = tree.path(exec.manifest_dir);
-    let compile_params = render_compile_params(exec.params, &mutated_root);
-
     let mut compile_argv = vec![exec.rustc.display().to_string()];
-    compile_argv.extend(compile_params.iter().cloned());
+    compile_argv.extend(params.iter().cloned());
     compile_argv.push("-o".to_string());
     compile_argv.push(tree.output.display().to_string());
 
     let mut compile_cmd = Command::new(exec.rustc);
     configure_command_env(&mut compile_cmd, base_env)
-        .args(&compile_params)
+        .args(params)
         .arg("-o")
         .arg(&tree.output)
         .envs(exec.rustc_env)
         // Last, deliberately: `rustc_env` carries the configured
         // `CARGO_MANIFEST_DIR`, which points into the real execroot rather
         // than into this scenario's copy of the sources.
-        .env("CARGO_MANIFEST_DIR", &staged_manifest_dir);
+        .env("CARGO_MANIFEST_DIR", manifest_dir);
 
     let build_offset = log_len(log_path);
     let build_start = Instant::now();
@@ -1371,7 +1407,7 @@ fn run_scenario(
         duration: build_start.elapsed(),
         process_status: build_exit,
         argv: compile_argv,
-        output: read_log_from(log_path, build_offset),
+        output: captured_output(read_log_from(log_path, build_offset)),
     });
 
     if !build_exit.is_success() {
@@ -1401,7 +1437,7 @@ fn run_scenario(
         duration: test_start.elapsed(),
         process_status: test_exit,
         argv: test_argv,
-        output: read_log_from(log_path, test_offset),
+        output: captured_output(read_log_from(log_path, test_offset)),
     });
 
     Ok(phases)
@@ -1423,10 +1459,28 @@ struct PlanExecution<'a> {
     /// overwrite each other's staged source and then score whichever mutation
     /// happened to be on disk when rustc ran.
     stages: Vec<Stage>,
-    /// Per node, in `rebuild_order`, with `${pwd}` already expanded.
-    node_params: Vec<Vec<String>>,
+    /// Per worker, then per node in `rebuild_order`.
+    node_setup: Vec<Vec<NodeSetup>>,
     /// Per node, in `rebuild_order`.
     node_envs: Vec<HashMap<String, String>>,
+}
+
+/// One node's rustc invocation against one worker's staged tree.
+///
+/// Everything here is a function of (worker, node) alone, and a campaign runs
+/// that pair once per mutant. Rewriting the params in particular is a pass over
+/// every rustc argument doing prefix matches and building a new string vector,
+/// which was being redone for every node of every scenario to produce the same
+/// answer each time.
+struct NodeSetup {
+    /// Params with the crate root and every rebuilt dependency already pointed
+    /// into this worker's tree.
+    params: Vec<String>,
+    /// Where this node's rebuilt artifact goes. Its parent is created once,
+    /// here, rather than per scenario.
+    output: PathBuf,
+    /// `CARGO_MANIFEST_DIR` inside the staged sources.
+    manifest_dir: PathBuf,
 }
 
 /// Build one staged tree per worker, concurrently.
@@ -1499,11 +1553,32 @@ impl<'a> PlanExecution<'a> {
             );
         }
 
+        let mut node_setup = Vec::with_capacity(stages.len());
+        for stage in &stages {
+            let mut setup = Vec::with_capacity(plan.rebuild_order.len());
+            for (index, node) in plan.rebuild_order.iter().enumerate() {
+                let output = stage.artifact(&node.output_path);
+                if let Some(parent) = output.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
+                }
+                setup.push(NodeSetup {
+                    params: stage.rewrite_params(
+                        &node_params[index],
+                        &stage.crate_root(&node.crate_root_path),
+                    ),
+                    output,
+                    manifest_dir: stage.manifest_dir(&node.manifest_dir),
+                });
+            }
+            node_setup.push(setup);
+        }
+
         Ok(PlanExecution {
             rustc,
             plan,
             stages,
-            node_params,
+            node_setup,
             node_envs,
         })
     }
@@ -1724,13 +1799,9 @@ fn test_target_env(
     }
 
     let undeclared_outputs = run_dir.join("test.outputs");
-    for dir in [run_dir, &undeclared_outputs] {
-        fs::create_dir_all(dir)
-            .map_err(|e| format!("Failed to create {}: {}", dir.display(), e))?;
-    }
-    for key in ["TEST_TMPDIR", "HOME", "TMPDIR", "TMP", "TEMP"] {
-        env.insert(OsString::from(key), run_dir.to_path_buf().into_os_string());
-    }
+    point_scratch_env_at(&mut env, run_dir, None)?;
+    fs::create_dir_all(&undeclared_outputs)
+        .map_err(|e| format!("Failed to create {}: {}", undeclared_outputs.display(), e))?;
     env.insert(
         OsString::from("XML_OUTPUT_FILE"),
         run_dir.join("test.xml").into_os_string(),
@@ -1770,20 +1841,23 @@ fn test_target_env(
 /// Recompile every node in the plan, in order, against the staged sources.
 fn rebuild_nodes(
     exec: &PlanExecution<'_>,
-    stage: &Stage,
+    worker: usize,
     base_env: &HashMap<OsString, OsString>,
     timeouts: Timeouts,
     log_path: &Path,
     phases: &mut Vec<PhaseResult>,
 ) -> Result<bool, String> {
+    let setup = exec
+        .node_setup
+        .get(worker)
+        .ok_or_else(|| format!("No node setup for worker {}", worker))?;
+
     for (index, node) in exec.plan.rebuild_order.iter().enumerate() {
-        let crate_root = stage.crate_root(&node.crate_root_path);
-        let params = stage.rewrite_params(&exec.node_params[index], &crate_root);
-        let output = stage.artifact(&node.output_path);
-        if let Some(parent) = output.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
-        }
+        let NodeSetup {
+            params,
+            output,
+            manifest_dir,
+        } = &setup[index];
 
         // `-o` fully determines the artifact: `mutation_args_writer.rs` strips
         // `--emit=`, and with no `--emit` rustc produces a single link output.
@@ -1798,11 +1872,11 @@ fn rebuild_nodes(
 
         let mut command = Command::new(exec.rustc);
         configure_command_env(&mut command, base_env)
-            .args(&params)
+            .args(params)
             .arg("-o")
-            .arg(&output)
+            .arg(output)
             .envs(&exec.node_envs[index])
-            .env("CARGO_MANIFEST_DIR", stage.manifest_dir(&node.manifest_dir));
+            .env("CARGO_MANIFEST_DIR", manifest_dir);
 
         let offset = log_len(log_path);
         let start = Instant::now();
@@ -1812,7 +1886,7 @@ fn rebuild_nodes(
             duration: start.elapsed(),
             process_status: exit,
             argv,
-            output: read_log_from(log_path, offset),
+            output: captured_output(read_log_from(log_path, offset)),
         });
 
         if !exit.is_success() {
@@ -1939,7 +2013,8 @@ fn run_test_targets(
             duration: result.duration,
             process_status: exit,
             argv: result.argv,
-            output: result.output,
+            // Bounded only now: `classify` above needed the whole thing.
+            output: captured_output(result.output),
         });
 
         if exit != Exit::Success {
@@ -2006,7 +2081,7 @@ fn run_plan_scenario(
 
     let base_env = options.env(worker)?;
     let mut phases = Vec::new();
-    if !rebuild_nodes(exec, stage, base_env, timeouts, log_path, &mut phases)? {
+    if !rebuild_nodes(exec, worker, base_env, timeouts, log_path, &mut phases)? {
         return Ok(phases);
     }
     run_test_targets(
@@ -2310,7 +2385,10 @@ fn acknowledge_sharding() -> Result<(), String> {
 /// Both narrowings are *selection*: a mutant another shard owns, or one the
 /// diff does not touch, is neither caught nor missed and simply does not appear
 /// in this run's score.
-fn select_mutants(args: &Args, mutants: Vec<Mutant>) -> Result<(Vec<Mutant>, Vec<String>), String> {
+fn select_mutants(
+    args: &Args,
+    mutants: Vec<Arc<Mutant>>,
+) -> Result<(Vec<Arc<Mutant>>, Vec<String>), String> {
     let mut mutants = mutants;
     // Why this invocation evaluates less than the whole mutant set. Empty means
     // it evaluates all of it, which is what a checked-in baseline needs in
@@ -2411,7 +2489,6 @@ fn run() -> i32 {
 
     let params = bail!(load_rustc_params(&args.params_file));
     let source_paths = bail!(read_source_paths(&args));
-    let input_paths = bail!(read_input_paths(&args, &source_paths));
 
     let mut sources: HashMap<PathBuf, String> = HashMap::new();
     for src in &source_paths {
@@ -2512,18 +2589,23 @@ fn run() -> i32 {
             workers,
         )));
     } else {
-        let trees = bail!(build_per_worker(workers, |worker| SourceTree::create(
-            &scratch_root.0.join(format!("tree{}", worker)),
-            &input_paths,
-        )));
+        let input_paths = bail!(read_input_paths(&args, &source_paths));
+        let crate_workers = bail!(build_per_worker(workers, |worker| {
+            let tree = SourceTree::create(
+                &scratch_root.0.join(format!("tree{}", worker)),
+                &input_paths,
+            )?;
+            Ok(CrateWorker {
+                params: render_compile_params(&params, &tree.path(&args.crate_root)),
+                manifest_dir: tree.path(&args.manifest_dir),
+                tree,
+            })
+        }));
         crate_execution = Some(CrateExecution {
             rustc: &args.rustc,
-            params: &params,
             rustc_env: &rustc_env,
-            crate_root: &args.crate_root,
-            manifest_dir: &args.manifest_dir,
             test_args: &args.test_args,
-            trees,
+            workers: crate_workers,
         });
     }
     let workspace = test_workspace(&cwd.clone().unwrap_or_default());
@@ -2802,8 +2884,8 @@ mod tests {
         }
     }
 
-    fn sample_mutant(source_path: &str) -> Mutant {
-        Mutant {
+    fn sample_mutant(source_path: &str) -> Arc<Mutant> {
+        Arc::new(Mutant {
             source_path: PathBuf::from(source_path),
             name: format!("{}:1:24: replace > with <=", source_path),
             unlocated_name: format!("{}: replace > with <=", source_path),
@@ -2816,7 +2898,7 @@ mod tests {
             mutated_source: "fn f(x: i32) -> bool { x <= 0 }\n".to_string(),
             diff: "@@ -1,1 +1,1 @@\n-fn f(x: i32) -> bool { x > 0 }\n+fn f(x: i32) -> bool { x <= 0 }\n"
                 .to_string(),
-        }
+        })
     }
 
     fn phase(phase: Phase, process_status: Exit) -> PhaseResult {
@@ -2920,7 +3002,7 @@ mod tests {
     }
 
     /// Run a sequential campaign with no deadline and default timeouts.
-    fn campaign<F>(mutants: &[Mutant], execute: F) -> Result<CampaignOutput, String>
+    fn campaign<F>(mutants: &[Arc<Mutant>], execute: F) -> Result<CampaignOutput, String>
     where
         F: Fn(Option<&Mutant>, usize, Timeouts, usize) -> Result<Vec<PhaseResult>, String> + Sync,
     {
@@ -3377,7 +3459,7 @@ mod tests {
 
     #[test]
     fn parallel_workers_report_in_mutant_order_and_drop_nothing() {
-        let mutants: Vec<Mutant> = (0..12)
+        let mutants: Vec<Arc<Mutant>> = (0..12)
             .map(|i| sample_mutant(&format!("src/lib{}.rs", i)))
             .collect();
         let workers = 4;
@@ -3429,7 +3511,7 @@ mod tests {
 
     #[test]
     fn an_error_from_one_worker_fails_the_campaign() {
-        let mutants: Vec<Mutant> = (0..8)
+        let mutants: Vec<Arc<Mutant>> = (0..8)
             .map(|i| sample_mutant(&format!("src/lib{}.rs", i)))
             .collect();
         let result = run_mutation_campaign(

@@ -23,6 +23,7 @@
 #![allow(dead_code)]
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// What phase of running a scenario.
@@ -140,10 +141,14 @@ pub struct Mutant {
 }
 
 /// A scenario is either a baseline build+test with no mutations, or one mutant.
+///
+/// The mutant is shared rather than owned: it carries the whole mutated text of
+/// its source file plus the diff, and it is otherwise copied into a scenario,
+/// into a shard selection and into a diff selection.
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub enum Scenario {
     Baseline,
-    Mutant(Mutant),
+    Mutant(Arc<Mutant>),
 }
 
 impl fmt::Display for Scenario {
@@ -163,7 +168,7 @@ impl Scenario {
     pub fn mutant(&self) -> Option<&Mutant> {
         match self {
             Scenario::Baseline => None,
-            Scenario::Mutant(mutant) => Some(mutant),
+            Scenario::Mutant(mutant) => Some(mutant.as_ref()),
         }
     }
 }
@@ -176,8 +181,38 @@ pub struct PhaseResult {
     pub process_status: Exit,
     /// The command that was run, as an argv list.
     pub argv: Vec<String>,
-    /// Combined stdout/stderr, used for logs and failure reporting.
+    /// The tail of the combined stdout/stderr, used for failure reporting.
+    ///
+    /// Bounded by [`captured_output`]: the whole log is already on disk under
+    /// `mutants.out/log/`, and a campaign holds one of these per phase per
+    /// mutant. A build that emits a megabyte of rustc diagnostics used to keep
+    /// that megabyte in memory for the rest of the run.
     pub output: String,
+}
+
+/// How much of a phase's output to keep in memory.
+const MAX_CAPTURED_OUTPUT: usize = 8 * 1024;
+
+/// Keep the tail of a phase's output, noting anything dropped.
+///
+/// The tail rather than the head: it is where rustc's `error: aborting due to`
+/// and libtest's `test result:` are. Anything that has to be *classified* --
+/// the infrastructure-failure patterns in particular -- is matched against the
+/// full text when it is read, before it reaches here.
+pub fn captured_output(output: String) -> String {
+    if output.len() <= MAX_CAPTURED_OUTPUT {
+        return output;
+    }
+    // On a character boundary, so the result is still valid UTF-8.
+    let mut start = output.len() - MAX_CAPTURED_OUTPUT;
+    while start < output.len() && !output.is_char_boundary(start) {
+        start += 1;
+    }
+    format!(
+        "[{} earlier bytes omitted; the full log is in mutants.out/log/]\n{}",
+        start,
+        &output[start..]
+    )
 }
 
 impl PhaseResult {
@@ -191,6 +226,10 @@ impl PhaseResult {
 pub struct ScenarioOutcome {
     pub scenario: Scenario,
     pub phase_results: Vec<PhaseResult>,
+    /// Collapsed once, at construction. The report and the artifact writers
+    /// between them walk the outcome list about ten times asking each entry for
+    /// its summary, and the phase results do not change after this point.
+    summary: SummaryOutcome,
 }
 
 impl ScenarioOutcome {
@@ -199,10 +238,13 @@ impl ScenarioOutcome {
             !phase_results.is_empty(),
             "a scenario always runs at least the build phase",
         );
-        ScenarioOutcome {
+        let mut outcome = ScenarioOutcome {
             scenario,
             phase_results,
-        }
+            summary: SummaryOutcome::Success,
+        };
+        outcome.summary = outcome.compute_summary();
+        outcome
     }
 
     pub fn last_phase(&self) -> Phase {
@@ -265,6 +307,10 @@ impl ScenarioOutcome {
     ///   out falls through `check_or_build_failed` to `has_timeout` and is
     ///   reported as `Timeout`, not `Unviable`.
     pub fn summary(&self) -> SummaryOutcome {
+        self.summary
+    }
+
+    fn compute_summary(&self) -> SummaryOutcome {
         match self.scenario {
             Scenario::Baseline => {
                 if self.has_timeout() {
@@ -507,8 +553,8 @@ impl LabOutcome {
 mod tests {
     use super::*;
 
-    fn mutant() -> Mutant {
-        Mutant {
+    fn mutant() -> Arc<Mutant> {
+        Arc::new(Mutant {
             source_path: std::path::PathBuf::from("test/lib.rs"),
             name: "test/lib.rs:2:5: replace add -> i32 with 0".to_string(),
             unlocated_name: "test/lib.rs: replace add -> i32 with 0".to_string(),
@@ -520,7 +566,7 @@ mod tests {
             description: "replace add -> i32 with 0".to_string(),
             mutated_source: String::new(),
             diff: String::new(),
-        }
+        })
     }
 
     fn phase(phase: Phase, process_status: Exit) -> PhaseResult {

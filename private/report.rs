@@ -23,6 +23,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 
@@ -119,7 +120,7 @@ impl Output {
     pub fn finish(
         &self,
         lab: &LabOutcome,
-        not_run: &[Mutant],
+        not_run: &[Arc<Mutant>],
         exit_code: ExitCode,
     ) -> Result<(), String> {
         let end_time = jiff::Timestamp::now();
@@ -186,7 +187,7 @@ fn scenario_json(outcome: &ScenarioOutcome) -> Value {
 
 fn mutant_json(mutant: &Mutant) -> Value {
     json!({
-        "file": mutant.source_path.to_string_lossy().replace('\\', "/"),
+        "file": crate::display_path(&mutant.source_path),
         "name": mutant.name,
         "unlocated_name": mutant.unlocated_name,
         "genre": mutant.genre,
@@ -227,13 +228,13 @@ fn outcomes_json(
     )
 }
 
-fn mutants_json(lab: &LabOutcome, not_run: &[Mutant]) -> String {
+fn mutants_json(lab: &LabOutcome, not_run: &[Arc<Mutant>]) -> String {
     let mut items: Vec<Value> = lab
         .mutant_outcomes()
         .filter_map(|o| o.scenario.mutant())
         .map(mutant_json)
         .collect();
-    items.extend(not_run.iter().map(mutant_json));
+    items.extend(not_run.iter().map(|mutant| mutant_json(mutant)));
     format!(
         "{}\n",
         serde_json::to_string_pretty(&Value::Array(items)).unwrap_or_default()
@@ -249,7 +250,7 @@ fn annotations(lab: &LabOutcome) -> String {
         };
         out.push_str(&format!(
             "::warning file={file},line={line},col={col},endLine={endline},endCol={endcol},title=Missed mutant:: {message}\n",
-            file = mutant.source_path.to_string_lossy().replace('\\', "/"),
+            file = crate::display_path(&mutant.source_path),
             line = mutant.span_start_line,
             col = mutant.span_start_column,
             endline = mutant.span_end_line,
@@ -266,8 +267,8 @@ mod tests {
     use crate::outcome::{Exit, Phase, PhaseResult, Scenario, ScenarioOutcome};
     use std::time::Duration;
 
-    fn mutant(name: &str) -> Mutant {
-        Mutant {
+    fn mutant(name: &str) -> Arc<Mutant> {
+        Arc::new(Mutant {
             source_path: PathBuf::from("test/lib.rs"),
             name: format!("test/lib.rs:2:5: {}", name),
             unlocated_name: format!("test/lib.rs: {}", name),
@@ -279,7 +280,7 @@ mod tests {
             description: name.to_string(),
             mutated_source: String::new(),
             diff: format!("--- test/lib.rs\n+++ {}\n@@ -1,1 +1,1 @@\n-a\n+b\n", name),
-        }
+        })
     }
 
     fn phase(phase: Phase, process_status: Exit) -> PhaseResult {

@@ -116,6 +116,21 @@ fn link(target: &Path, at: &Path) -> Result<(), String> {
     symlink(target, at).map_err(describe)
 }
 
+/// The crate root, if `param` is the placeholder standing in for it.
+///
+/// `mutation_args_writer.rs` replaces the crate root -- the one positional
+/// argument in a rustc invocation -- with a token, because the params file is
+/// generated once and every scenario compiles from a different copy of the
+/// sources. Both the single-crate path and the plan path substitute it back,
+/// and this is the one place that knows the token is a whole argument rather
+/// than a substring.
+pub fn crate_root_param(param: &str, crate_root: &Path) -> Option<String> {
+    if param == crate::CRATE_ROOT_PLACEHOLDER {
+        return Some(crate_root.display().to_string());
+    }
+    None
+}
+
 /// Copy one compile input into a staged tree, keeping its position in the tree.
 ///
 /// `fs::copy` rather than reading into a buffer and writing it back out: the
@@ -776,8 +791,8 @@ does not cover the crate being mutated",
                 rewritten.push(param.clone());
                 continue;
             }
-            if param == crate::CRATE_ROOT_PLACEHOLDER {
-                rewritten.push(crate_root.display().to_string());
+            if let Some(root) = crate_root_param(param, crate_root) {
+                rewritten.push(root);
                 continue;
             }
             if param == "-L" {

@@ -11,7 +11,7 @@
 //! the wrong thing and score mutants MISSED, so a missing field is an error
 //! rather than a default.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -207,11 +207,14 @@ impl Plan {
             return Ok(());
         }
 
-        if !self
+        // A rebuild order can hold every crate between the mutated one and the
+        // test binary, so each of these is a set lookup rather than a scan.
+        let rebuilt: HashSet<&str> = self
             .rebuild_order
             .iter()
-            .any(|node| node.key == self.mutated_key)
-        {
+            .map(|node| node.key.as_str())
+            .collect();
+        if !rebuilt.contains(self.mutated_key.as_str()) {
             return Err(format!(
                 "the mutated crate ({}) is not in the rebuild order, so nothing the mutation \
 changes would be recompiled",
@@ -222,8 +225,9 @@ changes would be recompiled",
         // The overlay is what redirects `-Ldependency=`; a rebuilt artifact
         // whose directory has no overlay would be found in its original
         // directory, still stale.
+        let overlays: HashSet<&str> = self.overlay_dirs.iter().map(String::as_str).collect();
         for node in &self.rebuild_order {
-            if !self.overlay_dirs.contains(&node.output_dir) {
+            if !overlays.contains(node.output_dir.as_str()) {
                 return Err(format!(
                     "{} is rebuilt into {} but that directory has no overlay",
                     node.label, node.output_dir
@@ -233,19 +237,17 @@ changes would be recompiled",
 
         // Postorder from the aspect's depset. Recompiling a dependent before
         // its dependency links the stale copy.
-        let mut built: Vec<&str> = Vec::new();
+        let mut built: HashSet<&str> = HashSet::new();
         for node in &self.rebuild_order {
             for dep in &node.direct_dep_keys {
-                if self.rebuild_order.iter().any(|other| other.key == *dep)
-                    && !built.contains(&dep.as_str())
-                {
+                if rebuilt.contains(dep.as_str()) && !built.contains(dep.as_str()) {
                     return Err(format!(
                         "{} is rebuilt before its dependency {}",
                         node.label, dep
                     ));
                 }
             }
-            built.push(&node.key);
+            built.insert(&node.key);
         }
 
         Ok(())

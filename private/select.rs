@@ -9,8 +9,12 @@
 //! Both are *selection*, not scoring. A mutant another shard owns, or one no
 //! diff touched, is neither caught nor missed and must not appear in the score.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::Arc;
 
+use crate::display_path;
+use crate::mutants_json::parse_hunk_start;
 use crate::outcome::Mutant;
 
 /// One slice of a sharded campaign: `k` of `n`.
@@ -61,7 +65,7 @@ impl Sharding {
     }
 
     /// The mutants this shard is responsible for.
-    pub fn select(self, shard: Shard, mutants: Vec<Mutant>) -> Vec<Mutant> {
+    pub fn select(self, shard: Shard, mutants: Vec<Arc<Mutant>>) -> Vec<Arc<Mutant>> {
         match self {
             Sharding::RoundRobin => mutants
                 .into_iter()
@@ -81,16 +85,6 @@ impl Sharding {
             }
         }
     }
-}
-
-/// One hunk header: the line the hunk starts at in the new file.
-fn parse_hunk_new_start(line: &str) -> Option<usize> {
-    // `@@ -old,count +new,count @@ optional context`
-    let rest = line.strip_prefix("@@")?;
-    let plus = rest.find('+')?;
-    let after = &rest[plus + 1..];
-    let number: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-    number.parse().ok()
 }
 
 /// The `+++ b/path` header, with the `b/` prefix diffs usually carry stripped.
@@ -175,7 +169,7 @@ pub fn changed_lines(diff: &str) -> BTreeMap<String, Vec<usize>> {
         }
         if line.starts_with("@@") {
             flush(&path, &mut hunk_start, &mut hunk_lines, &mut changed);
-            hunk_start = parse_hunk_new_start(line);
+            hunk_start = parse_hunk_start(line, '+');
             continue;
         }
         if hunk_start.is_some() && matches!(line.chars().next(), Some('+' | '-' | ' ') | None) {
@@ -198,7 +192,7 @@ pub fn changed_lines(diff: &str) -> BTreeMap<String, Vec<usize>> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum DiffSelection {
     /// The diff selected these mutants.
-    Selected(Vec<Mutant>),
+    Selected(Vec<Arc<Mutant>>),
     /// The diff parsed but touched no Rust source this campaign mutates.
     ///
     /// Not an error: a change that only touches documentation legitimately has
@@ -209,21 +203,31 @@ pub enum DiffSelection {
 }
 
 /// Keep only mutants whose span intersects a line the diff changed.
-pub fn select_in_diff(mutants: Vec<Mutant>, diff: &str) -> DiffSelection {
+pub fn select_in_diff(mutants: Vec<Arc<Mutant>>, diff: &str) -> DiffSelection {
     let changed = changed_lines(diff);
+
+    // Resolved once per source file rather than once per mutant: a crate has
+    // far more mutants than files, and normalizing the path allocates a string
+    // for every one of them.
+    let mut lines_by_source: HashMap<&Path, Option<&Vec<usize>>> = HashMap::new();
+    for mutant in &mutants {
+        lines_by_source
+            .entry(mutant.source_path.as_path())
+            .or_insert_with(|| changed.get(&display_path(&mutant.source_path)));
+    }
+
     let mut touches_a_mutated_file = false;
     let mut selected = Vec::new();
 
-    for mutant in mutants {
-        let path = mutant.source_path.to_string_lossy().replace('\\', "/");
-        let Some(lines) = changed.get(&path) else {
+    for mutant in &mutants {
+        let Some(Some(lines)) = lines_by_source.get(mutant.source_path.as_path()) else {
             continue;
         };
         touches_a_mutated_file = true;
         if (mutant.span_start_line..=mutant.span_end_line)
             .any(|line| lines.binary_search(&line).is_ok())
         {
-            selected.push(mutant);
+            selected.push(Arc::clone(mutant));
         }
     }
 
@@ -241,8 +245,8 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn mutant(path: &str, start: usize, end: usize) -> Mutant {
-        Mutant {
+    fn mutant(path: &str, start: usize, end: usize) -> Arc<Mutant> {
+        Arc::new(Mutant {
             source_path: PathBuf::from(path),
             name: format!("{}:{}: mutation", path, start),
             unlocated_name: format!("{}: mutation", path),
@@ -254,16 +258,16 @@ mod tests {
             description: "mutation".to_string(),
             mutated_source: String::new(),
             diff: String::new(),
-        }
+        })
     }
 
-    fn numbered(count: usize) -> Vec<Mutant> {
+    fn numbered(count: usize) -> Vec<Arc<Mutant>> {
         (0..count)
             .map(|i| mutant("src/lib.rs", i + 1, i + 1))
             .collect()
     }
 
-    fn starts(mutants: &[Mutant]) -> Vec<usize> {
+    fn starts(mutants: &[Arc<Mutant>]) -> Vec<usize> {
         mutants.iter().map(|m| m.span_start_line).collect()
     }
 
