@@ -43,7 +43,6 @@ MutationCompilePlanInfo = provider(
                        "rustc argument construction. `rust_mutation_test` has " +
                        "no other way to see them, since they belong to the " +
                        "target named by `crate` rather than to itself.",
-        "inputs": "depset[File]: files the runner needs to rebuild these nodes.",
         "node": "struct: this target's node, or None if it is not a Rust crate.",
         "nodes": "depset[struct]: all reachable nodes, postorder (deps first).",
     },
@@ -96,7 +95,6 @@ def _direct_dep_keys(crate_info):
 def _collect_transitive(ctx):
     """Gather plan info from every attribute the aspect follows."""
     nodes = []
-    inputs = []
     for attr_name in _ASPECT_ATTRS:
         attr_value = getattr(ctx.rule.attr, attr_name, None)
         if attr_value == None:
@@ -106,13 +104,11 @@ def _collect_transitive(ctx):
             if type(dep) != "Target":
                 continue
             if MutationCompilePlanInfo in dep:
-                plan = dep[MutationCompilePlanInfo]
-                nodes.append(plan.nodes)
-                inputs.append(plan.inputs)
-    return nodes, inputs
+                nodes.append(dep[MutationCompilePlanInfo].nodes)
+    return nodes
 
 def _mutation_plan_aspect_impl(target, ctx):
-    transitive_nodes, transitive_inputs = _collect_transitive(ctx)
+    transitive_nodes = _collect_transitive(ctx)
 
     crate_info = None
     if rust_common.crate_info in target:
@@ -127,7 +123,6 @@ def _mutation_plan_aspect_impl(target, ctx):
             crate_attrs = crate_rule_attrs(ctx),
             node = None,
             nodes = depset(transitive = transitive_nodes, order = "postorder"),
-            inputs = depset(transitive = transitive_inputs),
         )]
 
     node_model = node_compile_model(
@@ -176,6 +171,21 @@ def _mutation_plan_aspect_impl(target, ctx):
         inputs_path = node_model.inputs_file.short_path,
         rustc_env_path = node_model.rustc_env_file.short_path,
         rustc_env_files_path = node_model.rustc_env_files_list.short_path,
+        # Everything the runner needs to rebuild *this* node, carried on the
+        # node rather than accumulated into one provider-wide depset. Only the
+        # reverse-reachable set from the mutated crate is ever rebuilt --
+        # typically a handful of nodes -- so the rule takes these from
+        # `rebuild_order` and the rest of the closure never reaches runfiles.
+        runtime_files = depset(
+            [
+                crate_info.output,
+                node_model.params_file,
+                node_model.inputs_file,
+                node_model.rustc_env_file,
+                node_model.rustc_env_files_list,
+            ],
+            transitive = [node_model.compile_inputs],
+        ),
     )
 
     # `postorder` puts dependencies before dependents, which is exactly the
@@ -184,16 +194,6 @@ def _mutation_plan_aspect_impl(target, ctx):
         crate_attrs = crate_rule_attrs(ctx),
         node = node,
         nodes = depset([node], transitive = transitive_nodes, order = "postorder"),
-        inputs = depset(
-            [
-                crate_info.output,
-                node_model.params_file,
-                node_model.inputs_file,
-                node_model.rustc_env_file,
-                node_model.rustc_env_files_list,
-            ],
-            transitive = transitive_inputs + [node_model.compile_inputs],
-        ),
     )]
 
 mutation_plan_aspect = aspect(

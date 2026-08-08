@@ -219,6 +219,11 @@ def _emit_plan(ctx, model):
     Every node it names is recompiled per mutant, in the order given, and every
     `runs` entry is then executed against a runfiles tree with the rebuilt
     artifacts substituted in.
+
+    Returns:
+        tuple: the plan file, and the nodes it rebuilds. Only those nodes'
+        artifacts have to reach runfiles, which is why the caller gets them
+        back rather than reading a provider-wide depset.
     """
     nodes = _plan_nodes(ctx)
 
@@ -298,7 +303,7 @@ def _emit_plan(ctx, model):
 
     plan_file = ctx.actions.declare_file(ctx.label.name + ".plan.json")
     ctx.actions.write(plan_file, json.encode_indent(plan, indent = "  "))
-    return plan_file
+    return plan_file, rebuild_order
 
 def _rust_mutation_test_impl(ctx):
     """Implementation of the rust_mutation_test rule."""
@@ -318,7 +323,7 @@ def _rust_mutation_test_impl(ctx):
     _check_toolchain_can_run_what_it_builds(ctx, toolchain)
     _check_baseline_is_not_narrowed(ctx)
 
-    plan_file = _emit_plan(ctx, model)
+    plan_file, rebuild_order = _emit_plan(ctx, model)
 
     # Write the runner args to a param file instead of generating a shell script.
     cargo_mutants_tool = ctx.executable._cargo_mutants
@@ -428,15 +433,16 @@ def _rust_mutation_test_impl(ctx):
         if default_info.default_runfiles:
             target_runfiles.append(default_info.default_runfiles)
 
-    plan_inputs = [
-        target[MutationCompilePlanInfo].inputs
-        for target in [ctx.attr.crate] + ctx.attr.test_targets
-        if MutationCompilePlanInfo in target
-    ]
+    # Only the nodes actually rebuilt per mutant, not the whole graph the aspect
+    # walked. The aspect has to see every `CrateInfo` target to work out which
+    # ones are reverse-reachable from the mutated crate, but a node outside that
+    # set is never recompiled and its params, sources and compile inputs have no
+    # business being staged into this target's runfiles.
+    rebuild_inputs = [node.runtime_files for node in rebuild_order]
     crate_default_info = ctx.attr.crate[DefaultInfo]
     runfiles = ctx.runfiles(
         files = direct_files,
-        transitive_files = depset(transitive = [model.compile_inputs] + plan_inputs),
+        transitive_files = depset(transitive = [model.compile_inputs] + rebuild_inputs),
     ).merge_all([
         ctx.attr._mutation_runner[DefaultInfo].default_runfiles,
         ctx.attr._cargo_mutants[DefaultInfo].default_runfiles,
