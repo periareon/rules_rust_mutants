@@ -191,7 +191,11 @@ pub struct PhaseResult {
 }
 
 /// How much of a phase's output to keep in memory.
-const MAX_CAPTURED_OUTPUT: usize = 8 * 1024;
+///
+/// Public because `read_log_tail` in runner.rs reads exactly this much off the
+/// end of a log rather than reading the whole thing and throwing the front
+/// away; the two have to agree or the results differ.
+pub const MAX_CAPTURED_OUTPUT: usize = 8 * 1024;
 
 /// Keep the tail of a phase's output, noting anything dropped.
 ///

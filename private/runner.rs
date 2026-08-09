@@ -31,7 +31,7 @@ use mutants_json::{
 };
 use outcome::{
     captured_output, Exit, ExitCode, LabOutcome, Mutant, Phase, PhaseResult, Scenario,
-    ScenarioOutcome, SummaryOutcome,
+    ScenarioOutcome, SummaryOutcome, MAX_CAPTURED_OUTPUT,
 };
 use plan::{Plan, Run};
 use process::{run_with_timeout, TimeoutOptions, Timeouts};
@@ -1382,6 +1382,65 @@ fn read_log_from(path: &Path, offset: u64) -> String {
     }
 }
 
+/// The last [`MAX_CAPTURED_OUTPUT`] bytes of what was appended after `offset`.
+///
+/// Byte-for-byte what `captured_output(read_log_from(path, offset))` produces
+/// for a valid-UTF-8 log, without holding the whole log in memory on the way.
+/// A build that emits a megabyte of rustc diagnostics used to have that
+/// megabyte read, decoded and then discarded down to eight kilobytes.
+///
+/// Only for output that is reported and never classified. Anything matched
+/// against the infrastructure-failure patterns has to see the whole text, or a
+/// `panic:` line early in a long log would be missed and the mutant scored
+/// CAUGHT on a harness that never ran.
+fn read_log_tail(path: &Path, offset: u64) -> String {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) => return format!("(could not read log {}: {})", path.display(), e),
+    };
+    let end = match file.metadata() {
+        Ok(metadata) => metadata.len(),
+        Err(e) => return format!("(could not read log {}: {})", path.display(), e),
+    };
+    if end <= offset {
+        return "no output".to_string();
+    }
+
+    let available = end - offset;
+    let keep = (MAX_CAPTURED_OUTPUT as u64).min(available);
+    let start = end - keep;
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buffer = Vec::new();
+    if let Err(e) = file.read_to_end(&mut buffer) {
+        return format!("(could not read log {}: {})", path.display(), e);
+    }
+
+    if available <= MAX_CAPTURED_OUTPUT as u64 {
+        let text = String::from_utf8_lossy(&buffer).into_owned();
+        return if text.trim().is_empty() {
+            "no output".to_string()
+        } else {
+            text
+        };
+    }
+
+    // Seeking to a fixed byte offset can land inside a multi-byte character.
+    // `captured_output` walks forward to the next boundary; do the same, by
+    // dropping the UTF-8 continuation bytes the split left at the front.
+    let mut skipped = 0;
+    while skipped < buffer.len() && (buffer[skipped] & 0b1100_0000) == 0b1000_0000 {
+        skipped += 1;
+    }
+    let text = String::from_utf8_lossy(&buffer[skipped..]).into_owned();
+    format!(
+        "[{} earlier bytes omitted; the full log is in mutants.out/log/]\n{}",
+        available as usize - (buffer.len() - skipped),
+        text
+    )
+}
+
 fn log_len(path: &Path) -> u64 {
     fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
@@ -1467,7 +1526,7 @@ fn run_scenario(
         duration: build_start.elapsed(),
         process_status: build_exit,
         argv: compile_argv,
-        output: captured_output(read_log_from(log_path, build_offset)),
+        output: read_log_tail(log_path, build_offset),
     });
 
     if !build_exit.is_success() {
@@ -1497,7 +1556,7 @@ fn run_scenario(
         duration: test_start.elapsed(),
         process_status: test_exit,
         argv: test_argv,
-        output: captured_output(read_log_from(log_path, test_offset)),
+        output: read_log_tail(log_path, test_offset),
     });
 
     Ok(phases)
@@ -1946,7 +2005,7 @@ fn rebuild_nodes(
             duration: start.elapsed(),
             process_status: exit,
             argv,
-            output: captured_output(read_log_from(log_path, offset)),
+            output: read_log_tail(log_path, offset),
         });
 
         if !exit.is_success() {
@@ -1975,6 +2034,12 @@ struct RunResult {
     exit: Exit,
     duration: Duration,
     output: String,
+    /// Whether `output` is already the bounded tail rather than the whole log.
+    ///
+    /// The two cases read the log differently, and the caller must not shorten
+    /// it a second time: `captured_output` applied to an already-truncated
+    /// string would count the omission banner's own bytes as log content.
+    bounded: bool,
     argv: Vec<String>,
 }
 
@@ -2009,10 +2074,24 @@ fn execute_run(
     let offset = log_len(log_path);
     let start = Instant::now();
     let exit = run_with_timeout(&mut command, timeouts.test, log_path)?;
+
+    // A run that succeeded or timed out is never classified -- an infra
+    // failure is a *failing* run that failed for the wrong reason -- so its log
+    // is only ever reported, and the tail is all that survives anyway. Every
+    // other exit has to be matched against the infrastructure-failure patterns
+    // line by line, and a `panic:` early in a long log would be missed if only
+    // the tail were read.
+    let bounded = matches!(exit, Exit::Success | Exit::Timeout);
+    let output = if bounded {
+        read_log_tail(log_path, offset)
+    } else {
+        read_log_from(log_path, offset)
+    };
     Ok(RunResult {
         exit,
         duration: start.elapsed(),
-        output: read_log_from(log_path, offset),
+        output,
+        bounded,
         argv: vec![executable.display().to_string()],
     })
 }
@@ -2073,8 +2152,13 @@ fn run_test_targets(
             duration: result.duration,
             process_status: exit,
             argv: result.argv,
-            // Bounded only now: `classify` above needed the whole thing.
-            output: captured_output(result.output),
+            // Bounded here only if it was not bounded on the way in; `classify`
+            // above needs the whole text for anything it might reject.
+            output: if result.bounded {
+                result.output
+            } else {
+                captured_output(result.output)
+            },
         });
 
         if exit != Exit::Success {
@@ -2622,6 +2706,28 @@ fn run() -> i32 {
     // work is only set up for the mutants this invocation actually owns.
     let (mutants, mut narrowed_by) = bail!(select_mutants(&args, mutants));
 
+    // Nothing below this point does anything when there are no mutants: it
+    // stages worker trees, prepares an execution and runs a baseline, all so
+    // that a campaign of zero scenarios can report zero results. Bazel's
+    // sharding handshake is already done, so returning here is safe.
+    //
+    // The artifacts are still written, empty. A consumer collecting
+    // `mutants.out` across shards should not have to special-case the shard
+    // whose filters matched nothing.
+    if mutants.is_empty() {
+        match Output::for_bazel_test(&preferred_temp_dir()) {
+            Ok(output) => {
+                let lab = LabOutcome::default();
+                if let Err(e) = output.finish(&lab, &[], lab.exit_code()) {
+                    eprintln!("WARNING: failed to write mutants.out artifacts: {}", e);
+                }
+            }
+            Err(e) => eprintln!("WARNING: failed to write mutants.out artifacts: {}", e),
+        }
+        println!("No mutations generated.");
+        return 0;
+    }
+
     let plan = match &args.plan_file {
         Some(plan_file) => bail!(Plan::load(plan_file)),
         None => Plan::default(),
@@ -2910,6 +3016,65 @@ mod tests {
     use super::*;
     use outcome::Exit;
     use std::time::Duration;
+
+    /// Write `content` to a scratch file and return its path plus its guard.
+    fn log_with(content: &[u8]) -> (TempDirGuard, PathBuf) {
+        let dir = TempDirGuard(create_unique_temp_dir().expect("temp dir"));
+        let path = dir.0.join("scenario.log");
+        fs::write(&path, content).expect("write log");
+        (dir, path)
+    }
+
+    /// The property that lets `read_log_tail` replace the pair it is named for.
+    fn assert_tail_matches_full_read(content: &[u8], offset: u64) {
+        let (_guard, path) = log_with(content);
+        assert_eq!(
+            read_log_tail(&path, offset),
+            captured_output(read_log_from(&path, offset)),
+        );
+    }
+
+    #[test]
+    fn tail_matches_reading_the_whole_log_when_it_is_short() {
+        assert_tail_matches_full_read(b"error: aborting due to 1 previous error\n", 0);
+    }
+
+    #[test]
+    fn tail_matches_reading_the_whole_log_when_it_is_truncated() {
+        let mut content = vec![b'x'; MAX_CAPTURED_OUTPUT * 3];
+        content.extend_from_slice(b"\ntest result: FAILED\n");
+        assert_tail_matches_full_read(&content, 0);
+    }
+
+    #[test]
+    fn tail_matches_reading_the_whole_log_from_an_offset() {
+        let mut content = b"build phase output\n".to_vec();
+        let offset = content.len() as u64;
+        content.extend(std::iter::repeat_n(b'y', MAX_CAPTURED_OUTPUT * 2));
+        assert_tail_matches_full_read(&content, offset);
+    }
+
+    #[test]
+    fn tail_lands_on_a_character_boundary() {
+        // The cut point falls mid-character, so both paths have to walk past
+        // the continuation bytes rather than emit invalid UTF-8.
+        let mut content = vec![b'z'; MAX_CAPTURED_OUTPUT - 1];
+        for _ in 0..16 {
+            content.extend_from_slice("€".as_bytes());
+        }
+        assert_tail_matches_full_read(&content, 0);
+        let (_guard, path) = log_with(&content);
+        assert!(read_log_tail(&path, 0).ends_with('€'));
+    }
+
+    #[test]
+    fn tail_of_nothing_is_no_output() {
+        let (_guard, path) = log_with(b"");
+        assert_eq!(read_log_tail(&path, 0), "no output");
+
+        let (_guard, path) = log_with(b"earlier phase\n");
+        assert_eq!(read_log_tail(&path, 14), "no output");
+    }
 
     fn make_args() -> Args {
         Args {
