@@ -367,6 +367,7 @@ def emit_rustc_params_file(ctx, name, rustc_flags, build_flags_files, compile_in
     # the two expansions overlapping is harmless.
     writer_args.add_all(
         compile_inputs,
+        expand_directories = False,
         map_each = root_path,
         uniquify = True,
         format_each = "--strip-prefix=%s",
