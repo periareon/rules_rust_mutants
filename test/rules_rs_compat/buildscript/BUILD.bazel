@@ -1,0 +1,30 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+load("@rules_rust_mutants//rs:defs.bzl", "rust_mutation_test")
+
+exports_files([
+    "Cargo.lock",
+    "Cargo.toml",
+])
+
+rust_library(
+    name = "buildscript_fixture",
+    srcs = ["lib.rs"],
+    edition = "2021",
+    deps = ["@buildscript_crates//:serde"],
+)
+
+rust_test(
+    name = "buildscript_fixture_test",
+    crate = ":buildscript_fixture",
+)
+
+# Runs a real campaign, deliberately. The defect this pins -- expanding a
+# build script's TreeArtifact in an action that does not depend on it -- is
+# invisible to analysis and only fails when `RustMutationWriteParams` executes.
+rust_mutation_test(
+    name = "buildscript_mutation_test",
+    size = "medium",
+    crate = ":buildscript_fixture",
+    test_targets = [":buildscript_fixture_test"],
+)
