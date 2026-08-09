@@ -141,6 +141,23 @@ the output for `SURVIVED` needs updating.
   into per-mutant slots rather than appended as they finish, so the report reads
   in mutant order however the work was scheduled.
 
+- **`env` and `env_inherit`**, modelled on `rust_test`'s attributes of the same
+  names. The campaign otherwise runs in a scrubbed environment built from an
+  allowlist, so that a result cannot depend on the machine that produced it;
+  these are the two ways past it. `env` values are settled at analysis time and
+  are subject to `$(location)`/`$(rootpath)`/`$(execpath)` and Make-variable
+  substitution, resolved against `test_targets` and `crate`. `env_inherit`
+  names variables to take from the invoking environment.
+
+  Both apply to everything the campaign spawns, `test_targets` entries
+  included, whose own `RunEnvironmentInfo` is merged over the top.
+  `RUST_MUTATION_TEST_ARGS_FILE` is reserved and setting it in `env` is an
+  error: it is how the runner is told where its arguments are.
+
+  `test_args` is location-expanded the same way. `rustc_flags` is not, because
+  rules_rust's own argument construction already expands it — against this
+  target's `data` rather than against `crate`.
+
 - **`test_args`** replaces the hardcoded `--test-threads=1` on the synthesized
   test binary; that remains the default. It does not apply to `test_targets`
   entries, which take their arguments from their own `args` attribute.

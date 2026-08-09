@@ -45,6 +45,9 @@ _FAIL_ON_VALUES = [
     "not_run",
 ]
 
+# How the runner finds its argument file. Reserved: `env` may not set it.
+_ARGS_FILE_ENV = "RUST_MUTATION_TEST_ARGS_FILE"
+
 def _plan_nodes(ctx):
     """All compile nodes reachable from `crate` and `test_targets`, postorder."""
     transitive = []
@@ -60,6 +63,14 @@ def _test_target_label(target):
     Bazel's own `TEST_TARGET` is `//pkg:name`. rules_itest's `svcinit` only
     checks that the variable is non-empty, but a wrapper that parses it would
     be confused by the extra sigil.
+
+    Only the main repository is handled. A target in an external repository
+    keeps its canonical `@@repo+//pkg:name`, where Bazel would write the
+    apparent `@repo//pkg:name`; there is no mapping from one to the other in
+    Starlark. A wrapper that both lives in another repository and parses this
+    variable would see a spelling it does not expect. Nothing in reach does, and
+    the alternative -- guessing at the apparent name -- would be wrong in a way
+    that is harder to notice.
 
     Args:
         target (Target): A `test_targets` entry.
@@ -430,6 +441,16 @@ def _check_crate_is_visible_to_this_entry_point(ctx, crate_plan, api):
         ),
     )
 
+def _check_fail_on_values(ctx):
+    """`fail_on` cannot use `values`: it is a list, and Bazel checks per-list."""
+    for outcome in ctx.attr.fail_on:
+        if outcome not in _FAIL_ON_VALUES:
+            fail("Invalid `fail_on` value {} on {}; expected one of {}".format(
+                repr(outcome),
+                ctx.label,
+                ", ".join([repr(value) for value in _FAIL_ON_VALUES]),
+            ))
+
 def _check_crate_is_not_an_alias(ctx):
     """Reject `crate = ":some_alias"`.
 
@@ -470,9 +491,16 @@ def rust_mutation_test_impl(ctx, api):
     Returns:
         list: The rule's providers.
     """
+
+    # Everything that can be rejected from the attributes alone is rejected
+    # before any analysis work happens, so a misconfigured target fails on the
+    # mistake rather than on something derived from it.
     crate_plan = ctx.attr.crate[MutationCompilePlanInfo]
     _check_crate_is_visible_to_this_entry_point(ctx, crate_plan, api)
     _check_crate_is_not_an_alias(ctx)
+    _check_fail_on_values(ctx)
+    _check_baseline_is_not_narrowed(ctx)
+
     model = compile_model(
         ctx = ctx,
         api = api,
@@ -487,9 +515,30 @@ def rust_mutation_test_impl(ctx, api):
     )
     toolchain = model.toolchain
     _check_toolchain_can_run_what_it_builds(ctx, toolchain)
-    _check_baseline_is_not_narrowed(ctx)
 
     plan_file, rebuild_order = _emit_plan(ctx, model)
+
+    # What `$(location ...)` in `env` and `test_args` may name. The crate is in
+    # there alongside `test_targets` because a mutation target usually has no
+    # `data` of its own: the files a run needs belong to the crate under test.
+    #
+    # `rustc_flags` is deliberately absent -- `construct_arguments` expands
+    # those itself, and doing it here first would leave it nothing to find.
+    location_targets = ctx.attr.test_targets + [ctx.attr.crate]
+
+    environment = api.expand_dict_value_locations(
+        ctx,
+        ctx.attr.env,
+        location_targets,
+        {},
+    )
+    if _ARGS_FILE_ENV in environment:
+        fail(
+            ("{} sets `{}` in `env`. That variable is how the runner is told " +
+             "where its arguments are; overriding it would either point the " +
+             "runner at something that is not an argument file or leave it with " +
+             "no arguments at all.").format(ctx.label, _ARGS_FILE_ENV),
+        )
 
     # Write the runner args to a param file instead of generating a shell script.
     cargo_mutants_tool = ctx.executable._cargo_mutants
@@ -519,14 +568,6 @@ def rust_mutation_test_impl(ctx, api):
     args_content.add("--rustc-env-files-list", model.rustc_env_files_list.short_path)
     if ctx.file.mutants_config:
         args_content.add("--mutants-config", ctx.file.mutants_config.short_path)
-    for outcome in ctx.attr.fail_on:
-        if outcome not in _FAIL_ON_VALUES:
-            fail("Invalid `fail_on` value {} on {}; expected one of {}".format(
-                repr(outcome),
-                ctx.label,
-                ", ".join([repr(value) for value in _FAIL_ON_VALUES]),
-            ))
-
     args_content.add_all(ctx.attr.exclude_re, before_each = "--exclude-re")
     args_content.add_all(ctx.attr.examine_re, before_each = "--examine-re")
     args_content.add_all(ctx.attr.skip_calls, before_each = "--skip-calls")
@@ -548,8 +589,25 @@ def rust_mutation_test_impl(ctx, api):
         args_content.add("--expected-survivors", ctx.file.expected_survivors.short_path)
         args_content.add("--expected-survivors-source", ctx.file.expected_survivors.short_path)
         args_content.add("--update-target", "{}.update".format(ctx.label))
-    args_content.add_all(ctx.attr.test_args, before_each = "--test-arg")
+    args_content.add_all(
+        [
+            ctx.expand_location(arg, targets = location_targets)
+            for arg in ctx.attr.test_args
+        ],
+        before_each = "--test-arg",
+    )
     args_content.add_all(ctx.attr.fail_on, before_each = "--fail-on")
+
+    # The runner builds every subprocess environment from an allowlist, so it
+    # has to be told about these separately from `RunEnvironmentInfo` -- which
+    # covers the runner's own process, and only when Bazel is the one starting
+    # it. Values for `env`, since those are settled at analysis time; names for
+    # `env_inherit`, whose values are by definition not.
+    args_content.add_all(
+        ["{}={}".format(key, environment[key]) for key in sorted(ctx.attr.env.keys())],
+        before_each = "--env",
+    )
+    args_content.add_all(ctx.attr.env_inherit, before_each = "--env-inherit")
     if ctx.attr.allow_survivors:
         args_content.add("--allow-survivors")
     if ctx.attr.test_timeout_secs >= 0:
@@ -617,14 +675,17 @@ def rust_mutation_test_impl(ctx, api):
         if r
     ] + target_runfiles)
 
+    environment[_ARGS_FILE_ENV] = rlocation_path(args_file, ctx.workspace_name)
+
     return [
         DefaultInfo(
             executable = runner,
             runfiles = runfiles,
         ),
-        RunEnvironmentInfo(environment = {
-            "RUST_MUTATION_TEST_ARGS_FILE": rlocation_path(args_file, ctx.workspace_name),
-        }),
+        RunEnvironmentInfo(
+            environment = environment,
+            inherited_environment = ctx.attr.env_inherit,
+        ),
     ]
 
 def make_rust_mutation_test_rule(implementation, api, plan_aspect):
@@ -725,6 +786,26 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                       "an alias before applying an aspect, so the plan would be built around " +
                       "a target the mutation rule never recorded as mutated and nothing " +
                       "would be rebuilt. An alias here is rejected at analysis time.",
+            ),
+            "env": attr.string_dict(
+                doc = "Environment variables to set when the campaign runs. Applies to the " +
+                      "runner and to everything it spawns, including `test_targets` entries, " +
+                      "whose own `RunEnvironmentInfo` is merged over the top." +
+                      "\n\n" +
+                      "Values are subject to `$(location)`/`$(rootpath)`/`$(execpath)` and " +
+                      "Make-variable substitution, resolved against `test_targets` and " +
+                      "`crate`." +
+                      "\n\n" +
+                      "`RUST_MUTATION_TEST_ARGS_FILE` is reserved: it is how the runner is " +
+                      "told where its arguments are, and setting it here is an error.",
+            ),
+            "env_inherit": attr.string_list(
+                doc = "Environment variables to inherit from the external environment." +
+                      "\n\n" +
+                      "The campaign is otherwise hermetic on purpose -- a mutant's build and " +
+                      "test see a scrubbed environment, so a result does not depend on who " +
+                      "ran it -- so reach for this only for something the machine genuinely " +
+                      "owns, such as a credential or a proxy setting.",
             ),
             "error_values": attr.string_list(
                 doc = "Extra error values to return from functions returning `Result`, e.g. " +
@@ -865,7 +946,12 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                       "Additional, not replacing: the crate's own `crate_features` and " +
                       "`rustc_flags` are taken from the target named by `crate` and applied " +
                       "first, so nothing has to be repeated here. These come last and can " +
-                      "therefore still override them.",
+                      "therefore still override them." +
+                      "\n\n" +
+                      "`$(location)` and friends work here too, expanded by rules_rust's own " +
+                      "argument construction against this target's `data` rather than by this " +
+                      "rule -- so unlike `env` and `test_args`, they do not resolve against " +
+                      "`crate` or `test_targets`.",
             ),
             "sharding": attr.string(
                 default = "slice",
@@ -905,6 +991,9 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                 doc = "Arguments passed to the synthesized test binary built from the crate's own " +
                       "inline `#[cfg(test)]` tests. The default keeps libtest single-threaded, " +
                       "which is what this rule has always done." +
+                      "\n\n" +
+                      "Subject to `$(location)`/`$(rootpath)`/`$(execpath)` and Make-variable " +
+                      "substitution, resolved against `test_targets` and `crate`." +
                       "\n\n" +
                       "This does *not* apply to `test_targets` entries: those are real Bazel test " +
                       "targets and take their arguments from their own `args` attribute.",

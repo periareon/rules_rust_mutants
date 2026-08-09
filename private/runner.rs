@@ -120,6 +120,16 @@ struct Args {
     allow_survivors: bool,
     fail_on: Vec<String>,
     infra_failure_patterns: Vec<String>,
+    /// `KEY=VALUE` pairs from the rule's `env`, already location-expanded.
+    ///
+    /// Carried as values rather than read out of this process's environment,
+    /// even though `RunEnvironmentInfo` puts them there too: that only happens
+    /// when Bazel runs the target as a test, and the sh_test harnesses in
+    /// `//test` invoke the binary directly.
+    env: Vec<(String, String)>,
+    /// Names from the rule's `env_inherit`, read from this process's
+    /// environment. Unlike `env`, the values genuinely come from outside.
+    env_inherit: Vec<String>,
     confirm_caught_runs: usize,
     jobs: usize,
     test_args: Vec<String>,
@@ -188,6 +198,8 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
     let mut allow_survivors = false;
     let mut fail_on = Vec::new();
     let mut infra_failure_patterns = Vec::new();
+    let mut env = Vec::new();
+    let mut env_inherit = Vec::new();
     let mut confirm_caught_runs = 0usize;
     let mut jobs = 1usize;
     let mut test_args = Vec::new();
@@ -342,6 +354,24 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
             "--infra-failure-pattern" => {
                 infra_failure_patterns.push(next_arg_value(raw, &mut i, "--infra-failure-pattern"));
             }
+            "--env" => {
+                let entry = next_arg_value(raw, &mut i, "--env");
+                match entry.split_once('=') {
+                    Some((key, value)) if !key.is_empty() => {
+                        env.push((key.to_string(), value.to_string()));
+                    }
+                    _ => {
+                        eprintln!(
+                            "--env must be KEY=VALUE with a non-empty key, got '{}'",
+                            entry
+                        );
+                        std::process::exit(ExitCode::Usage as i32);
+                    }
+                }
+            }
+            "--env-inherit" => {
+                env_inherit.push(next_arg_value(raw, &mut i, "--env-inherit"));
+            }
             "--confirm-caught-runs" => {
                 let value = next_arg_value(raw, &mut i, "--confirm-caught-runs");
                 confirm_caught_runs = match value.parse::<usize>() {
@@ -436,6 +466,8 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
         allow_survivors,
         fail_on,
         infra_failure_patterns,
+        env,
+        env_inherit,
         confirm_caught_runs,
         jobs,
         test_args,
@@ -763,12 +795,29 @@ fn point_scratch_env_at(
     Ok(())
 }
 
-fn subprocess_base_env() -> Result<HashMap<OsString, OsString>, String> {
+/// The environment every subprocess of the campaign starts from.
+///
+/// An allowlist, not a copy of our own environment: a mutant's build and test
+/// have to see the same environment wherever the campaign runs, or a result
+/// depends on the machine that produced it. The rule's `env` and `env_inherit`
+/// are the two ways past it, and `env` wins where they name the same variable
+/// -- it is the one the build states outright.
+fn subprocess_base_env(args: &Args) -> Result<HashMap<OsString, OsString>, String> {
     let mut env = HashMap::new();
     for key in PASSTHROUGH_ENV_VARS {
         if let Some(value) = std::env::var_os(key) {
             env.insert(OsString::from(key), value);
         }
+    }
+    for key in &args.env_inherit {
+        // Absent is not an error: `env_inherit` names a variable the outside
+        // environment *may* set, and a test that needs one can say so itself.
+        if let Some(value) = std::env::var_os(key) {
+            env.insert(OsString::from(key), value);
+        }
+    }
+    for (key, value) in &args.env {
+        env.insert(OsString::from(key), OsString::from(value));
     }
 
     if let Some(test_tmpdir) = std::env::var_os("TEST_TMPDIR") {
@@ -2517,7 +2566,7 @@ fn run() -> i32 {
     }
 
     let rustc_env = bail!(load_rustc_env(&args));
-    let subprocess_env = bail!(subprocess_base_env());
+    let subprocess_env = bail!(subprocess_base_env(&args));
 
     if !sources.contains_key(&args.crate_root) {
         eprintln!("Crate root {} not in sources", args.crate_root.display());
@@ -2888,6 +2937,8 @@ mod tests {
             allow_survivors: false,
             fail_on: vec!["missed".to_string(), "timeout".to_string()],
             infra_failure_patterns: Vec::new(),
+            env: Vec::new(),
+            env_inherit: Vec::new(),
             confirm_caught_runs: 0,
             jobs: 1,
             test_args: Vec::new(),

@@ -279,7 +279,23 @@ def uses_cc_common_link(rule_attr, toolchain):
         return True
     if setting == 0:
         return False
-    return bool(getattr(toolchain, "_experimental_use_cc_common_link", False))
+
+    # The toolchain default. Deliberately not `getattr(..., False)`: this
+    # question decides whether a node can be rebuilt at all, and answering
+    # "no it does not use cc_common.link" because the field has been renamed
+    # would let the campaign run and report every mutant MISSED. Both pinned
+    # rule sets spell it `_experimental_use_cc_common_link` and neither offers
+    # a public equivalent, so its absence means the field moved.
+    if not hasattr(toolchain, "_experimental_use_cc_common_link"):
+        fail(
+            "The Rust toolchain has no `_experimental_use_cc_common_link` field, so " +
+            "whether this node is linked with `cc_common.link` cannot be determined. " +
+            "That mode compiles with `--emit=obj` and links through the C++ toolchain, " +
+            "which this rule cannot reproduce, and guessing wrong scores every mutant " +
+            "MISSED. The field has most likely been renamed upstream; " +
+            "`uses_cc_common_link` in mutation_compile.bzl needs updating to match.",
+        )
+    return bool(toolchain._experimental_use_cc_common_link)
 
 def build_mutation_test_crate(ctx, crate, toolchain, label, api, output_hash):
     """Create a test-mode `CrateInfo` used only for canonical arg generation.
@@ -360,8 +376,8 @@ def emit_rustc_params_file(ctx, name, rustc_flags, build_flags_files, compile_in
     params_file = ctx.actions.declare_file(name + ".rustc_params")
 
     writer_args = ctx.actions.args()
-    writer_args.add("--output={}".format(params_file.path))
-    writer_args.add("--crate-root-placeholder={}".format(CRATE_ROOT_PLACEHOLDER))
+    writer_args.add(params_file, format = "--output=%s")
+    writer_args.add(CRATE_ROOT_PLACEHOLDER, format = "--crate-root-placeholder=%s")
 
     # `map_each` runs when the action does, so the compile closure is never
     # flattened at analysis time just to recover the two or three distinct

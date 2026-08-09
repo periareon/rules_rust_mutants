@@ -545,6 +545,32 @@ rust_mutation_test(
 )
 
 rust_library(
+    name = "env_example",
+    srcs = ["env/lib.rs"],
+    data = ["env/message.txt"],
+    edition = "2021",
+    lint_config = ":mutation_fixture_lints",
+)
+
+rust_mutation_test(
+    name = "env_example_mutation_test",
+    size = "small",
+    allow_survivors = True,
+    crate = ":env_example",
+    env = {
+        "MUTATION_ENV_LITERAL": "set-by-attr",
+        # `crate` and `test_targets` are what a `$(location)` here may name.
+        # Plural because a `rust_library` produces more than one file.
+        "MUTATION_ENV_LOCATION": "$(rootpaths :env_example)",
+    },
+    env_inherit = ["MUTATION_ENV_INHERITED"],
+    # Driven only by `env_support_test.sh`, which is what sets
+    # `MUTATION_ENV_INHERITED`. Run directly, the baseline would fail on the
+    # test that reads it -- which is the point of listing it in `env_inherit`.
+    tags = ["manual"],
+)
+
+rust_library(
     name = "runtime_data_example",
     srcs = ["runtime_data/lib.rs"],
     data = ["runtime_data/message.txt"],
@@ -1037,6 +1063,13 @@ sh_test(
     size = "small",
     srcs = ["hermetic_env_support_test.sh"],
     data = [":hermetic_env_example_mutation_test"],
+)
+
+sh_test(
+    name = "env_support_test",
+    size = "small",
+    srcs = ["env_support_test.sh"],
+    data = [":env_example_mutation_test"],
 )
 
 sh_test(
