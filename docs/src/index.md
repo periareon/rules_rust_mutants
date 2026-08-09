@@ -109,7 +109,7 @@ filtering.
 ## Keeping runs affordable
 
 A mutation campaign is one compile-and-test cycle per mutant, so it is
-inherently expensive. Four independent levers:
+inherently expensive. Several independent levers:
 
 ```python
 rust_mutation_test(
@@ -129,18 +129,73 @@ rust_mutation_test(
   order however the work was scheduled.
 - `shard_count` — Bazel's own sharding. `sharding` picks the strategy: `slice`
   (the default) gives each shard a consecutive run of mutants so successive
-  builds within a shard differ less; `round-robin` balances durations better at
-  the cost of build time.
+  builds within a shard differ less, which is what the incremental cache below
+  feeds on; `round-robin` balances durations better at the cost of build
+  time.
 - `in_diff` — for pull-request checks, only test what the change touched.
+- `incremental` — on by default. Each worker keeps a rustc incremental cache
+  across the mutants it evaluates, so only the first one in a worker is a cold
+  compile. See below for when it does nothing.
 - `test_timeout_secs` and friends — bound a mutant that loops forever. Mutants
   get `max(minimum_test_timeout_secs, ceil(baseline × timeout_multiplier))` by
   default, and the whole process group is killed.
+
+`jobs > 1` written as a literal also gets the target a `cpu:<jobs>` tag, so
+Bazel schedules it for the cores it will use rather than budgeting one.
+`jobs = 0` — one worker per available core — has no number to declare at load
+time, so add `tags = ["cpu:N"]` yourself if the count is predictable.
 
 If a run is about to exceed Bazel's `TEST_TIMEOUT`, the runner stops starting
 new scenarios and reports what it skipped, rather than being SIGKILLed with no
 report at all. Skipped mutants are listed in `not_run.txt` and are scored as
 neither caught nor missed — and they fail the target, since `not_run` is in the
 default `fail_on`. A target that cannot finish is not a target that passed.
+
+### Build mutants cheaply
+
+A mutant's compile inherits the configuration of the invocation that built it.
+Under `-c opt`, or a `--config` that turns on LTO, every mutant pays for
+optimized code that only has to run one test suite and then be thrown away.
+
+The cheapest fix is to run mutation targets under a configuration of their own:
+
+```python
+# .bazelrc
+build:mutants -c fastbuild
+```
+
+```bash
+bazel test --config=mutants //...:all_mutation_tests
+```
+
+Per target, `rustc_flags` on the `rust_mutation_test` is applied last and
+overrides both the crate's own flags and the toolchain's:
+
+```python
+rust_mutation_test(
+    name = "my_lib_mutation_test",
+    crate = ":my_lib",
+    rustc_flags = [
+        "-Copt-level=0",
+        "-Cdebuginfo=0",
+        "-Ccodegen-units=16",
+    ],
+)
+```
+
+> **Validate the cheap configuration once before adopting it.** Some crates
+> only *link* under particular codegen settings — a crate with a custom
+> unwinder, for instance, may need `lto=thin` to avoid duplicate `_Unwind_*`
+> symbols, and fails to link without it. Run a plain `bazel test` of the
+> mutation target under the new configuration first, and keep whatever linking
+> requires. A configuration that does not link turns every mutant `UNVIABLE`,
+> which scores as "no viable mutants" rather than as the build error it is.
+
+One interaction to know about: `-Clto` in any form turns off the per-worker
+incremental cache. LTO re-optimizes the whole graph when the test binary is
+linked, which is most of what incremental compilation was going to save, and
+older rustc versions reject the two options together outright. The runner says
+so on stdout when it happens.
 
 ### Reading a sharded campaign's results
 

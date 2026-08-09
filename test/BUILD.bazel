@@ -178,6 +178,42 @@ rust_mutation_test(
     tags = ["manual"],
 )
 
+# `incremental = False`, so the same crate can be run both ways and the
+# verdicts compared. Incremental compilation must change how long a campaign
+# takes and nothing else.
+rust_mutation_test(
+    name = "multifile_cold_mutation_test",
+    size = "small",
+    console_report = "full",
+    crate = ":multifile_example",
+    incremental = False,
+    tags = ["manual"],
+)
+
+# A crate that builds with LTO, which is the case the incremental guard is for.
+rust_library(
+    name = "lto_example",
+    srcs = ["incremental/lib.rs"],
+    edition = "2021",
+    lint_config = ":mutation_fixture_lints",
+    rustc_flags = [
+        # rules_rust compiles with `-Cembed-bitcode=no` by default, which rustc
+        # refuses to combine with LTO. A crate that really uses LTO turns it
+        # back on; the point of the fixture is the pair of flags, not how a
+        # consumer arrives at them.
+        "-Cembed-bitcode=yes",
+        "-Clto=thin",
+    ],
+)
+
+rust_mutation_test(
+    name = "lto_example_mutation_test",
+    size = "small",
+    console_report = "full",
+    crate = ":lto_example",
+    tags = ["manual"],
+)
+
 rust_library(
     name = "fallible_example",
     srcs = ["fallible/lib.rs"],
@@ -341,6 +377,19 @@ rust_mutation_test(
     console_report = "full",
     crate = ":multifile_example",
     jobs = 4,
+    tags = ["manual"],
+)
+
+# `jobs = 0`: one worker per available core, which on an executor means what
+# the cgroup allows rather than what the host has. The count is whatever the
+# machine running the test reports, so the test compares results rather than
+# asserting a number.
+rust_mutation_test(
+    name = "multifile_auto_jobs_mutation_test",
+    size = "medium",
+    console_report = "full",
+    crate = ":multifile_example",
+    jobs = 0,
     tags = ["manual"],
 )
 
@@ -938,6 +987,7 @@ sh_test(
     data = [
         ":chain_parallel_mutation_test",
         ":chain_plan_mutation_test",
+        ":multifile_auto_jobs_mutation_test",
         ":multifile_example_mutation_test",
         ":multifile_parallel_mutation_test",
     ],
@@ -1025,6 +1075,20 @@ sh_test(
     data = [
         ":infinite_loop_example_mutation_test",
         ":infinite_loop_strict_example_mutation_test",
+    ],
+)
+
+sh_test(
+    name = "incremental_support_test",
+    size = "medium",
+    srcs = ["incremental_support_test.sh"],
+    args = ["$(rootpath @bazel_tools//tools/zip:zipper)"],
+    data = [
+        ":chain_plan_mutation_test",
+        ":lto_example_mutation_test",
+        ":multifile_cold_mutation_test",
+        ":multifile_example_mutation_test",
+        "@bazel_tools//tools/zip:zipper",
     ],
 )
 

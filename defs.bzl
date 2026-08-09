@@ -133,7 +133,11 @@ rust_mutation_test(
   instead of on `missed`. `bazel run //your:target.update` regenerates it.
 - `in_diff` restricts a run to mutants on lines a unified diff changes.
 - Bazel's own `shard_count` splits a campaign across parallel invocations.
-- `jobs` evaluates several mutants at a time within one invocation.
+- `jobs` evaluates several mutants at a time within one invocation. A literal
+  `jobs > 1` also tags the target `cpu:<jobs>` so Bazel schedules it honestly.
+- `incremental` (on by default) lets each worker keep a rustc incremental cache
+  across its mutants, so only its first one is a cold compile. Off
+  automatically when the crate builds with LTO.
 
 ## Behavior Notes
 

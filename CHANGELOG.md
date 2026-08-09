@@ -37,6 +37,29 @@ Caught 3 of 3 viable mutants (100%); 1 unviable excluded
 `SURVIVED` is now spelled `MISSED`, matching cargo-mutants. Anything grepping
 the output for `SURVIVED` needs updating.
 
+### Added — `incremental`, on by default
+
+Each worker now keeps a rustc incremental cache across the mutants it
+evaluates, so only the first mutant a worker builds is a cold compile. Every
+mutant recompiles the same crate with one source file changed and everything
+else byte-identical, which is the case incremental compilation exists for; on a
+synthetic 400-function crate the warm compile is roughly twice as fast as the
+cold one, and the gap grows with how much codegen a crate does. A crate small
+enough that its compile is mostly process startup and linking — this repository's
+own fixtures, for instance — sees no difference either way.
+
+The cache lives in the worker's scratch directory and goes away with it. The
+cost is disk while the campaign runs.
+
+It turns itself off when the crate — or anything a plan rebuilds alongside it —
+builds with LTO, and says so on stdout. LTO re-optimizes the whole graph when
+the test binary is linked, which is most of what the cache was going to save,
+and older rustc versions reject the two options together outright. Set
+`incremental = False` to turn it off anywhere else.
+
+`sharding = "slice"`'s rationale ("successive builds within a shard differ
+less") is now load-bearing rather than aspirational.
+
 ### Changed — `mutants.out` is now `mutants.out.zip`
 
 A run leaves exactly one file in `$TEST_UNDECLARED_OUTPUTS_DIR`:

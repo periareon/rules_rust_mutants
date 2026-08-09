@@ -139,6 +139,11 @@ struct Args {
     console_report: ConsoleReport,
     confirm_caught_runs: usize,
     jobs: usize,
+    /// Whether each worker keeps a rustc incremental cache across its mutants.
+    ///
+    /// Every mutant recompiles the same crate with one file changed, which is
+    /// the case incremental compilation exists for. See `incremental_root`.
+    incremental: bool,
     test_args: Vec<String>,
     sharding: Sharding,
     in_diff: Option<PathBuf>,
@@ -210,6 +215,7 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
     let mut console_report = ConsoleReport::Full;
     let mut confirm_caught_runs = 0usize;
     let mut jobs = 1usize;
+    let mut incremental = true;
     let mut test_args = Vec::new();
     let mut sharding = Sharding::default();
     let mut in_diff = None;
@@ -359,6 +365,17 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
                     }
                 };
             }
+            "--incremental" => {
+                let value = next_arg_value(raw, &mut i, "--incremental");
+                incremental = match value.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    other => {
+                        eprintln!("--incremental must be true or false, got '{}'", other);
+                        std::process::exit(ExitCode::Usage as i32);
+                    }
+                };
+            }
             "--infra-failure-pattern" => {
                 infra_failure_patterns.push(next_arg_value(raw, &mut i, "--infra-failure-pattern"));
             }
@@ -492,6 +509,7 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
         console_report,
         confirm_caught_runs,
         jobs,
+        incremental,
         test_args,
         sharding,
         in_diff,
@@ -714,6 +732,92 @@ fn render_compile_params(params: &[String], mutated_root: &Path) -> Vec<String> 
         .iter()
         .map(|param| crate_root_param(param, mutated_root).unwrap_or_else(|| param.clone()))
         .collect()
+}
+
+/// Whether these rustc params ask for link-time optimization.
+///
+/// Recognises the option however it is spelled: `-Clto`, `-Clto=thin`,
+/// `-C lto=fat`, `--codegen lto`. `-Clinker-plugin-lto` is a different option
+/// and deliberately does not match.
+fn requests_lto(params: &[String]) -> bool {
+    fn names_lto(value: &str) -> bool {
+        value == "lto" || value.starts_with("lto=")
+    }
+
+    let mut expecting_codegen_value = false;
+    for param in params {
+        if expecting_codegen_value {
+            expecting_codegen_value = false;
+            if names_lto(param) {
+                return true;
+            }
+            continue;
+        }
+        match param.as_str() {
+            "-C" | "--codegen" => expecting_codegen_value = true,
+            _ => {
+                for prefix in ["-C", "--codegen="] {
+                    if let Some(rest) = param.strip_prefix(prefix) {
+                        if names_lto(rest) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Where each worker's rustc incremental cache lives, if it gets one.
+///
+/// Every mutant recompiles one crate with a single source file changed and
+/// everything else byte-identical, so the second mutant a worker builds can
+/// reuse most of the first one's work. The cache is per worker because two
+/// workers compiling into one directory would race, and it lives outside the
+/// staged tree so that clearing a scenario's output and rebuilt artifacts
+/// leaves it alone -- clearing it is what would make the whole thing pointless.
+///
+/// Turned off when the crate builds with LTO. Nothing is gained: LTO
+/// re-optimizes across the whole crate graph at link time, which is most of
+/// what incremental compilation was going to save. And older rustc versions --
+/// which a consumer pins, not this ruleset -- reject the two options together
+/// outright, so passing both would break their build rather than slow it down.
+fn incremental_root(
+    enabled: bool,
+    all_params: &[&[String]],
+    scratch_root: &Path,
+) -> Option<PathBuf> {
+    if !enabled {
+        return None;
+    }
+    if all_params.iter().any(|params| requests_lto(params)) {
+        println!(
+            "Incremental compilation is off: this crate builds with LTO. Every mutant will be a \
+cold compile."
+        );
+        return None;
+    }
+    Some(scratch_root.join("incremental"))
+}
+
+/// `params` with this worker's incremental cache appended, when it has one.
+///
+/// Appended last so it wins over anything in the params file, and given a
+/// directory of its own per worker. rustc namespaces the cache by crate inside
+/// that directory, so the several crates a plan rebuilds can share one.
+fn with_incremental(
+    mut params: Vec<String>,
+    incremental_root: Option<&Path>,
+    worker: usize,
+) -> Vec<String> {
+    if let Some(root) = incremental_root {
+        params.push(format!(
+            "-Cincremental={}",
+            root.join(format!("worker{}", worker)).display()
+        ));
+    }
+    params
 }
 
 fn preferred_temp_dir() -> PathBuf {
@@ -1659,6 +1763,8 @@ struct PlanPreparation<'a> {
     node_params: Vec<Vec<String>>,
     /// Per node, in `rebuild_order`.
     node_envs: Vec<HashMap<String, String>>,
+    /// The root of the per-worker incremental caches; see `incremental_root`.
+    incremental: Option<PathBuf>,
 }
 
 /// One node's rustc invocation against one worker's staged tree.
@@ -1713,7 +1819,13 @@ where
 
 impl<'a> PlanPreparation<'a> {
     /// Load everything that does not depend on which worker will use it.
-    fn new(rustc: &'a Path, plan: &'a Plan, stage_root: &Path) -> Result<Self, String> {
+    fn new(
+        rustc: &'a Path,
+        plan: &'a Plan,
+        stage_root: &Path,
+        incremental: bool,
+        scratch_root: &Path,
+    ) -> Result<Self, String> {
         let cwd = std::env::current_dir()
             .map_err(|e| format!("Failed to read current directory: {}", e))?;
         let workspace = test_workspace(&cwd);
@@ -1736,6 +1848,11 @@ impl<'a> PlanPreparation<'a> {
             );
         }
 
+        // Every node is checked, not just the crate under mutation: a
+        // dependency built with LTO is the same problem.
+        let node_param_slices: Vec<&[String]> = node_params.iter().map(Vec::as_slice).collect();
+        let incremental = incremental_root(incremental, &node_param_slices, scratch_root);
+
         Ok(PlanPreparation {
             rustc,
             plan,
@@ -1745,6 +1862,7 @@ impl<'a> PlanPreparation<'a> {
             runfiles_source,
             node_params,
             node_envs,
+            incremental,
         })
     }
 
@@ -1765,9 +1883,13 @@ impl<'a> PlanPreparation<'a> {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
             }
-            let params = stage.rewrite_params(
-                &self.node_params[index],
-                &stage.crate_root(&node.crate_root_path),
+            let params = with_incremental(
+                stage.rewrite_params(
+                    &self.node_params[index],
+                    &stage.crate_root(&node.crate_root_path),
+                ),
+                self.incremental.as_deref(),
+                worker,
             );
 
             // `-o` fully determines the artifact: `mutation_args_writer.rs`
@@ -2976,17 +3098,31 @@ fn run() -> i32 {
             &args.rustc,
             &plan,
             &scratch_root.0.join("stage"),
+            args.incremental,
+            &scratch_root.0,
         )));
     } else {
         crate_input_paths = bail!(read_input_paths(&args, &source_paths));
     }
+
+    // Only the path that is actually taken decides this, so the "off because
+    // of LTO" line is printed at most once.
+    let crate_incremental = if plan.is_multi_node() {
+        None
+    } else {
+        incremental_root(args.incremental, &[&params], &scratch_root.0)
+    };
 
     let stage_crate_worker = |worker: usize| -> Result<CrateWorker, String> {
         let tree = SourceTree::create(
             &scratch_root.0.join(format!("tree{}", worker)),
             &crate_input_paths,
         )?;
-        let worker_params = render_compile_params(&params, &tree.path(&args.crate_root));
+        let worker_params = with_incremental(
+            render_compile_params(&params, &tree.path(&args.crate_root)),
+            crate_incremental.as_deref(),
+            worker,
+        );
 
         let mut compile_argv = vec![args.rustc.display().to_string()];
         compile_argv.extend(worker_params.iter().cloned());
@@ -3415,6 +3551,7 @@ mod tests {
             console_report: ConsoleReport::Full,
             confirm_caught_runs: 0,
             jobs: 1,
+            incremental: true,
             test_args: Vec::new(),
             sharding: Sharding::default(),
             in_diff: None,
@@ -3539,6 +3676,70 @@ mod tests {
         let rendered = render_compile_params(&params, Path::new("/tmp/mutated/src/lib.rs"));
         assert_eq!(rendered[0], "/tmp/mutated/src/lib.rs");
         assert_eq!(rendered[1], "--crate-name=my_crate");
+    }
+
+    #[test]
+    fn lto_is_recognised_however_it_is_spelled() {
+        for params in [
+            vec!["-Clto"],
+            vec!["-Clto=thin"],
+            vec!["-Clto=fat"],
+            vec!["-C", "lto=thin"],
+            vec!["--codegen", "lto"],
+            vec!["--codegen=lto=thin"],
+            vec!["--crate-name=x", "-Clto=thin", "--edition=2021"],
+        ] {
+            let params: Vec<String> = params.iter().map(|p| (*p).to_string()).collect();
+            assert!(requests_lto(&params), "{:?}", params);
+        }
+    }
+
+    #[test]
+    fn options_that_merely_look_like_lto_are_not_lto() {
+        // `-Clinker-plugin-lto` is a different option, and rustc does not
+        // reject it alongside incremental compilation. Nor does a crate that
+        // happens to be named after it.
+        for params in [
+            vec!["-Clinker-plugin-lto"],
+            vec!["-C", "linker-plugin-lto"],
+            vec!["--crate-name=lto"],
+            vec!["-Ldependency=/x/lto"],
+            vec!["--extern=lto=/x/liblto.rlib"],
+            vec!["-Cltoish=1"],
+        ] {
+            let params: Vec<String> = params.iter().map(|p| (*p).to_string()).collect();
+            assert!(!requests_lto(&params), "{:?}", params);
+        }
+    }
+
+    #[test]
+    fn each_worker_gets_its_own_incremental_cache() {
+        let params = vec!["--crate-name=x".to_string()];
+        let root = incremental_root(true, &[&params], Path::new("/scratch"))
+            .expect("a crate without LTO gets a cache");
+
+        let first = with_incremental(params.clone(), Some(&root), 0);
+        let second = with_incremental(params.clone(), Some(&root), 1);
+        assert_eq!(
+            first.last().expect("flag"),
+            "-Cincremental=/scratch/incremental/worker0"
+        );
+        assert_eq!(
+            second.last().expect("flag"),
+            "-Cincremental=/scratch/incremental/worker1"
+        );
+
+        // Off, and the params are handed back untouched rather than emptied.
+        assert_eq!(with_incremental(params.clone(), None, 0), params);
+    }
+
+    #[test]
+    fn lto_anywhere_in_the_rebuild_set_turns_incremental_off() {
+        let clean = vec!["--crate-name=x".to_string()];
+        let with_lto = vec!["--crate-name=y".to_string(), "-Clto=thin".to_string()];
+        assert!(incremental_root(true, &[&clean, &with_lto], Path::new("/scratch")).is_none());
+        // And the attribute wins over everything.
+        assert!(incremental_root(false, &[&clean], Path::new("/scratch")).is_none());
     }
 
     /// Run the baseline and then the campaign, as `run` does.

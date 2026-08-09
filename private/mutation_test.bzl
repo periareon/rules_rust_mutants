@@ -582,6 +582,7 @@ def rust_mutation_test_impl(ctx, api):
     )
     args_content.add("--confirm-caught-runs", ctx.attr.confirm_caught_runs)
     args_content.add("--jobs", ctx.attr.jobs)
+    args_content.add("--incremental", "true" if ctx.attr.incremental else "false")
     args_content.add("--sharding", ctx.attr.sharding)
     if ctx.file.in_diff:
         args_content.add("--in-diff", ctx.file.in_diff.short_path)
@@ -925,15 +926,38 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                       "and health-check timeouts. A mutation that crashes a service or breaks a " +
                       "health endpoint is a legitimate catch.",
             ),
+            "incremental": attr.bool(
+                default = True,
+                doc = "Let each worker keep a rustc incremental cache across the mutants it " +
+                      "evaluates." +
+                      "\n\n" +
+                      "Every mutant recompiles the same crate with one source file changed and " +
+                      "everything else identical, so after the first one most of the work is " +
+                      "already done. The cache lives in the worker's scratch directory and goes " +
+                      "away with it; the cost is disk while the campaign runs." +
+                      "\n\n" +
+                      "Automatically off when the crate builds with LTO, which re-optimizes the " +
+                      "whole graph at link time and leaves incremental compilation nothing to " +
+                      "save; the runner says so when it happens. Set `False` to turn it off " +
+                      "everywhere else -- worth trying if a mutant's verdict ever looks like a " +
+                      "compiler bug rather than a test gap.",
+            ),
             "jobs": attr.int(
                 default = 1,
-                doc = "How many mutants to evaluate at a time. `0` means one per available core." +
+                doc = "How many mutants to evaluate at a time. `0` means one per available core, " +
+                      "as the machine reports it -- which on a container-based executor is what " +
+                      "the cgroup allows, not what the host has." +
                       "\n\n" +
                       "The default of `1` leaves parallelism to Bazel, which is already running " +
                       "other targets alongside this one; raise it when a single " +
                       "`rust_mutation_test` dominates the build. Each worker gets its own staged " +
                       "tree, `HOME` and `CARGO_HOME`, and results are reported in mutant order " +
                       "however the work was scheduled." +
+                      "\n\n" +
+                      "A literal `jobs > 1` also gets a `cpu:<jobs>` tag, so Bazel schedules the " +
+                      "target for the cores it will actually use. `jobs = 0` has no number to " +
+                      "declare at load time: add `tags = [\"cpu:N\"]` yourself, or accept that " +
+                      "Bazel budgets one core for a target that wants the machine." +
                       "\n\n" +
                       "Remember to raise `size`/`timeout` accordingly: they bound wall-clock " +
                       "time, not work.",
@@ -988,8 +1012,8 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                 doc = "How mutants are distributed when Bazel's own `shard_count` is set on this " +
                       "target. `slice` (the default, and cargo-mutants') gives each shard a " +
                       "consecutive run of mutants, so successive builds within a shard differ " +
-                      "less and rustc has more to reuse. `round-robin` balances shard durations " +
-                      "better at the cost of build time." +
+                      "less and each worker's incremental cache has more to reuse. " +
+                      "`round-robin` balances shard durations better at the cost of build time." +
                       "\n\n" +
                       "Sharding uses `shard_count` rather than an attribute of this rule: each " +
                       "shard then caches independently, works on RBE, and composes with " +

@@ -42,9 +42,9 @@ impl Shard {
 /// How mutants are distributed across shards.
 ///
 /// `Slice` is upstream's default and this one's: consecutive mutants land on
-/// the same shard, so each shard's successive builds differ less and rustc has
-/// more to reuse. `RoundRobin` balances shard durations better but pays for it
-/// in build time.
+/// the same shard, so each shard's successive builds differ less and the
+/// worker's incremental cache has more to reuse. `RoundRobin` balances shard
+/// durations better but pays for it in build time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Sharding {
     RoundRobin,
