@@ -19,16 +19,8 @@ coverage --combined_report=lcov
 # https://bazel.build/reference/command-line-reference#flag--experimental_fetch_all_coverage_outputs
 coverage --experimental_fetch_all_coverage_outputs
 
-# Required for some of the tests
-# https://bazel.build/reference/command-line-reference#flag--experimental_cc_shared_library
-common --experimental_cc_shared_library
-
 # Disable network access in sandboxes by default.
 build --sandbox_default_allow_network=false
-
-# Always include autoconf outputs in normal builds.
-build --output_groups=+autoconf_results
-build --output_groups=+autoconf_checks
 
 ###############################################################################
 ## Incompatibility flags

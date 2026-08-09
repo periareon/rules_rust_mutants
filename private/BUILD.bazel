@@ -1,4 +1,3 @@
-load("@bazel_skylib//:bzl_library.bzl", "bzl_library")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
 load("//3rdparty/crates:defs.bzl", "aliases", "all_crate_deps")
@@ -9,6 +8,11 @@ load("//3rdparty/crates:defs.bzl", "aliases", "all_crate_deps")
 # dependencies of a rule defined in this package plus a handful of fixtures in
 # `//test` and `//docs`.
 package(default_visibility = ["//:__subpackages__"])
+
+# The `.bzl` sources, so `//docs` can name them in its `bzl_library` targets.
+# `.bzl` *loading* does not need this -- that is governed by the file's own
+# visibility, which is the package default above -- only naming them as srcs.
+exports_files(glob(["*.bzl"]))
 
 # Kept in one place so the binary and its unit test cannot drift apart as the
 # runner grows modules.
@@ -92,17 +96,4 @@ rust_test(
     srcs = ["mutation_args_writer.rs"],
     crate_root = "mutation_args_writer.rs",
     edition = "2021",
-)
-
-bzl_library(
-    name = "bzl_lib",
-    srcs = glob(["**/*.bzl"]),
-    # Stardoc in `//docs` is the consumer, and it is a subpackage; named
-    # explicitly because the generated reference is a published artifact and
-    # should not break silently if the package default narrows again.
-    visibility = ["//:__subpackages__"],
-    deps = [
-        "@rules_rs_rules_rust//rust:bzl_lib",
-        "@rules_rust//rust:bzl_lib",
-    ],
 )

@@ -8,8 +8,10 @@ module(
 
 bazel_dep(name = "rules_rust", version = "0.69.0")
 bazel_dep(name = "rules_rs", version = "0.0.102")
-bazel_dep(name = "bazel_features", version = "1.47.0")
-bazel_dep(name = "bazel_skylib", version = "1.9.0")
+
+# 1.8.2 rather than something newer: this is rules_rust's own floor, and a
+# consumer should not have to raise theirs to take this module.
+bazel_dep(name = "bazel_skylib", version = "1.8.2")
 
 # Both are used only by `//test` and `//docs`; a consumer of this module
 # never loads either, so neither belongs in its dependency graph.

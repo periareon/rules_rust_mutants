@@ -272,6 +272,14 @@ would silently do nothing. A workflow step can `cat` the file.
 - Rustc parameters are materialized by a dedicated writer action into a
   runfiles-relative params file, which the runtime runner replays.
 
+## When something goes wrong that is not a mutant
+
+**`test-setup.sh: file: command not found`** on a managed or containerized
+executor. Bazel's own test wrapper calls `file(1)`, and minimal executor images
+often do not ship it. It is not a defect in this rule and not specific to
+mutation testing -- any Bazel test on that image hits it. Add `file` to the
+executor image.
+
 ## Local development
 
 ```bash

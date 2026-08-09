@@ -20,11 +20,14 @@ crates_vendor(
     tags = ["manual"],
 )
 
+# Stardoc in `//docs` is the only consumer; named explicitly because the
+# generated reference is a published artifact and should not break silently if
+# the package default narrows.
 bzl_library(
     name = "bzl_lib",
     srcs = [
         "//3rdparty/crates:crates.bzl",
         "//3rdparty/crates:defs.bzl",
     ],
-    visibility = ["//:__pkg__"],
+    visibility = ["//docs:__pkg__"],
 )
