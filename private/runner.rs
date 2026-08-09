@@ -993,6 +993,10 @@ fn enumerate_source(
         let unlocated = unlocated_name(&name, &display, raw.span_start_line, raw.span_start_column);
         let diff = rewrite_diff_paths(&raw.diff, &file_basename, &display);
 
+        // Applied here to validate it and then dropped. Keeping every mutant's
+        // full mutated file for the length of the campaign costs `mutants x
+        // file size` in memory; `run_one_scenario` re-applies the same diff to
+        // the same in-memory source when it actually needs the text.
         let mutated_source = apply_unified_diff(&diff_lines, &raw.diff).map_err(|e| {
             format!(
                 "Failed to apply cargo-mutants diff for {} ({}): {}",
@@ -1011,6 +1015,7 @@ fn enumerate_source(
             raw.span_end_line,
         )
         .map_err(|e| format!("Mutation {} was applied incorrectly: {}", name, e))?;
+        drop(mutated_source);
 
         // The change alone, with the `path: ` prefix stripped back off.
         let description = unlocated
@@ -1028,7 +1033,6 @@ fn enumerate_source(
             span_start_column: raw.span_start_column,
             span_end_column: raw.span_end_column,
             description,
-            mutated_source,
             diff,
         }));
     }
@@ -1470,6 +1474,14 @@ struct CrateWorker {
     /// `CARGO_MANIFEST_DIR` inside the staged sources: the crate's *package*
     /// directory, which is not in general the directory holding its crate root.
     manifest_dir: PathBuf,
+    /// The two argv lists this worker reports, built once for the campaign.
+    ///
+    /// Neither varies per mutant -- the tree path is the worker's, and the
+    /// mutation is a change to a file inside it -- so every scenario shares
+    /// these rather than rebuilding and owning a copy of a rustc command line
+    /// that can run to hundreds of arguments.
+    compile_argv: Arc<Vec<String>>,
+    test_argv: Arc<Vec<String>>,
 }
 
 fn run_scenario(
@@ -1484,6 +1496,8 @@ fn run_scenario(
         tree,
         params,
         manifest_dir,
+        compile_argv,
+        test_argv,
     } = exec
         .workers
         .get(worker)
@@ -1502,11 +1516,6 @@ fn run_scenario(
     tree.clear_output()?;
 
     let mut phases = Vec::new();
-    let mut compile_argv = vec![exec.rustc.display().to_string()];
-    compile_argv.extend(params.iter().cloned());
-    compile_argv.push("-o".to_string());
-    compile_argv.push(tree.output.display().to_string());
-
     let mut compile_cmd = Command::new(exec.rustc);
     configure_command_env(&mut compile_cmd, base_env)
         .args(params)
@@ -1525,7 +1534,7 @@ fn run_scenario(
         phase: Phase::Build,
         duration: build_start.elapsed(),
         process_status: build_exit,
-        argv: compile_argv,
+        argv: Arc::clone(compile_argv),
         output: read_log_tail(log_path, build_offset),
     });
 
@@ -1543,8 +1552,6 @@ fn run_scenario(
         ));
     }
 
-    let mut test_argv = vec![tree.output.display().to_string()];
-    test_argv.extend(exec.test_args.iter().cloned());
     let mut test_cmd = Command::new(&tree.output);
     configure_command_env(&mut test_cmd, base_env).args(exec.test_args);
 
@@ -1555,7 +1562,7 @@ fn run_scenario(
         phase: Phase::Test,
         duration: test_start.elapsed(),
         process_status: test_exit,
-        argv: test_argv,
+        argv: Arc::clone(test_argv),
         output: read_log_tail(log_path, test_offset),
     });
 
@@ -1600,6 +1607,8 @@ struct NodeSetup {
     output: PathBuf,
     /// `CARGO_MANIFEST_DIR` inside the staged sources.
     manifest_dir: PathBuf,
+    /// The argv this node reports, built once alongside its params.
+    argv: Arc<Vec<String>>,
 }
 
 /// Build one staged tree per worker, concurrently.
@@ -1681,13 +1690,28 @@ impl<'a> PlanExecution<'a> {
                     fs::create_dir_all(parent)
                         .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
                 }
+                let params = stage.rewrite_params(
+                    &node_params[index],
+                    &stage.crate_root(&node.crate_root_path),
+                );
+
+                // `-o` fully determines the artifact: `mutation_args_writer.rs`
+                // strips `--emit=`, and with no `--emit` rustc produces a
+                // single link output. rustc warns that it is ignoring
+                // `-Cextra-filename` because of `-o`, which is expected and
+                // harmless -- the name comes from `-o` and matches the
+                // original. `-Cmetadata`, which is what dependents' Strict
+                // Version Hashes actually check, is untouched.
+                let mut argv = vec![rustc.display().to_string()];
+                argv.extend(params.iter().cloned());
+                argv.push("-o".to_string());
+                argv.push(output.display().to_string());
+
                 setup.push(NodeSetup {
-                    params: stage.rewrite_params(
-                        &node_params[index],
-                        &stage.crate_root(&node.crate_root_path),
-                    ),
+                    params,
                     output,
                     manifest_dir: stage.manifest_dir(&node.manifest_dir),
+                    argv: Arc::new(argv),
                 });
             }
             node_setup.push(setup);
@@ -1976,18 +2000,8 @@ fn rebuild_nodes(
             params,
             output,
             manifest_dir,
+            argv,
         } = &setup[index];
-
-        // `-o` fully determines the artifact: `mutation_args_writer.rs` strips
-        // `--emit=`, and with no `--emit` rustc produces a single link output.
-        // rustc warns that it is ignoring `-Cextra-filename` because of `-o`,
-        // which is expected and harmless -- the name comes from `-o` and
-        // matches the original. `-Cmetadata`, which is what dependents' Strict
-        // Version Hashes actually check, is untouched.
-        let mut argv = vec![exec.rustc.display().to_string()];
-        argv.extend(params.iter().cloned());
-        argv.push("-o".to_string());
-        argv.push(output.display().to_string());
 
         let mut command = Command::new(exec.rustc);
         configure_command_env(&mut command, base_env)
@@ -2004,7 +2018,7 @@ fn rebuild_nodes(
             phase: Phase::Build,
             duration: start.elapsed(),
             process_status: exit,
-            argv,
+            argv: Arc::clone(argv),
             output: read_log_tail(log_path, offset),
         });
 
@@ -2040,7 +2054,7 @@ struct RunResult {
     /// it a second time: `captured_output` applied to an already-truncated
     /// string would count the omission banner's own bytes as log content.
     bounded: bool,
-    argv: Vec<String>,
+    argv: Arc<Vec<String>>,
 }
 
 /// Spawn one `test_targets` entry once, in its own scratch directory.
@@ -2092,7 +2106,7 @@ fn execute_run(
         duration: start.elapsed(),
         output,
         bounded,
-        argv: vec![executable.display().to_string()],
+        argv: Arc::new(vec![executable.display().to_string()]),
     })
 }
 
@@ -2239,6 +2253,69 @@ fn run_plan_scenario(
         &mut phases,
     )?;
     Ok(phases)
+}
+
+/// Run one scenario -- the baseline, or one mutant -- on one worker.
+///
+/// A free function rather than a closure so that the baseline can be started
+/// on worker 0 while the other workers are still being staged.
+#[allow(clippy::too_many_arguments)]
+fn run_one_scenario(
+    mutation: Option<&Mutant>,
+    index: usize,
+    timeouts: Timeouts,
+    worker: usize,
+    output: &Output,
+    sources: &HashMap<PathBuf, String>,
+    execution: Option<&PlanExecution<'_>>,
+    crate_execution: Option<&CrateExecution<'_>>,
+    options: &RunOptions<'_>,
+) -> Result<Vec<PhaseResult>, String> {
+    let label = match mutation {
+        Some(mutant) => mutant.name.as_str(),
+        None => "baseline",
+    };
+    let log_path = output.scenario_log(index, label);
+
+    // The mutated text is reconstructed here rather than carried on the mutant
+    // since enumeration: applying a diff to a string already in memory is
+    // microseconds, and keeping one mutated copy of a source file per mutant
+    // for the length of a campaign is not.
+    //
+    // It is the same diff against the same source that enumeration already
+    // applied and checked, so a failure here is not a bad mutant; it means the
+    // sources map and the mutant list have come apart, which is ours to fix.
+    let mutated = match mutation {
+        Some(mutant) => {
+            let source = sources.get(&mutant.source_path).ok_or_else(|| {
+                format!(
+                    "Mutation source {} was not present in input map",
+                    mutant.source_path.display()
+                )
+            })?;
+            let lines: Vec<&str> = source.split_inclusive('\n').collect();
+            let text = apply_unified_diff(&lines, &mutant.diff)
+                .map_err(|e| format!("Failed to re-apply the diff for mutant {}: {}", label, e))?;
+            Some((mutant.source_path.as_path(), text))
+        }
+        None => None,
+    };
+    let mutation = mutated.as_ref().map(|(path, text)| (*path, text.as_str()));
+
+    match (execution, crate_execution) {
+        (Some(execution), _) => run_plan_scenario(
+            execution, worker, sources, mutation, options, timeouts, &log_path,
+        ),
+        (None, Some(crate_execution)) => run_scenario(
+            crate_execution,
+            worker,
+            mutation,
+            options.env(worker)?,
+            timeouts,
+            &log_path,
+        ),
+        (None, None) => Err("no execution was prepared".to_string()),
+    }
 }
 
 fn ensure_external_symlink() {
@@ -2766,9 +2843,21 @@ fn run() -> i32 {
                 &scratch_root.0.join(format!("tree{}", worker)),
                 &input_paths,
             )?;
+            let worker_params = render_compile_params(&params, &tree.path(&args.crate_root));
+
+            let mut compile_argv = vec![args.rustc.display().to_string()];
+            compile_argv.extend(worker_params.iter().cloned());
+            compile_argv.push("-o".to_string());
+            compile_argv.push(tree.output.display().to_string());
+
+            let mut test_argv = vec![tree.output.display().to_string()];
+            test_argv.extend(args.test_args.iter().cloned());
+
             Ok(CrateWorker {
-                params: render_compile_params(&params, &tree.path(&args.crate_root)),
+                params: worker_params,
                 manifest_dir: tree.path(&args.manifest_dir),
+                compile_argv: Arc::new(compile_argv),
+                test_argv: Arc::new(test_argv),
                 tree,
             })
         }));
@@ -2815,32 +2904,17 @@ fn run() -> i32 {
         deadline,
         workers,
         |mutation, index, timeouts, worker| {
-            let label = match mutation {
-                Some(mutant) => mutant.name.as_str(),
-                None => "baseline",
-            };
-            let log_path = output.scenario_log(index, label);
-            let mutation = mutation.map(|m| (m.source_path.as_path(), m.mutated_source.as_str()));
-            match (&execution, &crate_execution) {
-                (Some(execution), _) => run_plan_scenario(
-                    execution,
-                    worker,
-                    &sources,
-                    mutation,
-                    &run_options,
-                    timeouts,
-                    &log_path,
-                ),
-                (None, Some(crate_execution)) => run_scenario(
-                    crate_execution,
-                    worker,
-                    mutation,
-                    run_options.env(worker)?,
-                    timeouts,
-                    &log_path,
-                ),
-                (None, None) => Err("no execution was prepared".to_string()),
-            }
+            run_one_scenario(
+                mutation,
+                index,
+                timeouts,
+                worker,
+                &output,
+                &sources,
+                execution.as_ref(),
+                crate_execution.as_ref(),
+                &run_options,
+            )
         },
     ) {
         Ok(campaign) => campaign,
@@ -3127,7 +3201,6 @@ mod tests {
             span_start_column: 24,
             span_end_column: 29,
             description: "replace > with <=".to_string(),
-            mutated_source: "fn f(x: i32) -> bool { x <= 0 }\n".to_string(),
             diff: "@@ -1,1 +1,1 @@\n-fn f(x: i32) -> bool { x > 0 }\n+fn f(x: i32) -> bool { x <= 0 }\n"
                 .to_string(),
         })
@@ -3138,7 +3211,7 @@ mod tests {
             phase,
             duration: Duration::from_millis(1),
             process_status,
-            argv: vec!["rustc".to_string()],
+            argv: Arc::new(vec!["rustc".to_string()]),
             output: "details".to_string(),
         }
     }
@@ -3376,7 +3449,7 @@ mod tests {
                     phase: Phase::Test,
                     duration: Duration::from_secs(10),
                     process_status: Exit::Success,
-                    argv: vec!["test".to_string()],
+                    argv: Arc::new(vec!["test".to_string()]),
                     output: String::new(),
                 },
             ]),
@@ -3495,7 +3568,7 @@ mod tests {
             phase: Phase::Test,
             duration: Duration::from_secs(1),
             process_status: Exit::Success,
-            argv: vec!["test_binary".to_string()],
+            argv: Arc::new(vec!["test_binary".to_string()]),
             output: output.to_string(),
         }
     }
@@ -3560,7 +3633,7 @@ mod tests {
                 phase: Phase::Build,
                 duration: Duration::from_secs(1),
                 process_status: Exit::Success,
-                argv: vec!["rustc".to_string()],
+                argv: Arc::new(vec!["rustc".to_string()]),
                 output: "running 0 tests\n".to_string(),
             },
             test_phase("running 4 tests\n"),

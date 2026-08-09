@@ -134,17 +134,21 @@ pub struct Mutant {
     /// The change alone, with no path or location prefix, e.g.
     /// `replace add -> i32 with 0`. This is what GitHub annotations show.
     pub description: String,
-    /// Full text of the source file with the mutation applied.
-    pub mutated_source: String,
     /// The unified diff, with paths rewritten to be workspace-relative.
+    ///
+    /// The mutated text itself is deliberately not kept. Enumeration applies
+    /// the diff and checks the result, then discards it: holding every mutant's
+    /// full copy of its source file for the length of a campaign costs
+    /// `mutants x file size`, and a scenario re-applies the diff when it needs
+    /// the text, which takes microseconds against a file already in memory.
     pub diff: String,
 }
 
 /// A scenario is either a baseline build+test with no mutations, or one mutant.
 ///
-/// The mutant is shared rather than owned: it carries the whole mutated text of
-/// its source file plus the diff, and it is otherwise copied into a scenario,
-/// into a shard selection and into a diff selection.
+/// The mutant is shared rather than owned: it is copied into a scenario, into a
+/// shard selection and into a diff selection, and carries its diff through all
+/// of them.
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub enum Scenario {
     Baseline,
@@ -180,7 +184,14 @@ pub struct PhaseResult {
     pub duration: Duration,
     pub process_status: Exit,
     /// The command that was run, as an argv list.
-    pub argv: Vec<String>,
+    ///
+    /// Shared rather than owned: it is the same list for every scenario a
+    /// worker runs -- the rustc invocation against that worker's tree, or the
+    /// test binary in it -- and a campaign holds one `PhaseResult` per phase
+    /// per mutant. Cloning the argv per scenario meant holding one copy of a
+    /// full rustc command line, which for a real crate is hundreds of
+    /// `--extern` and `-L` arguments, per mutant.
+    pub argv: Arc<Vec<String>>,
     /// The tail of the combined stdout/stderr, used for failure reporting.
     ///
     /// Bounded by [`captured_output`]: the whole log is already on disk under
@@ -568,7 +579,6 @@ mod tests {
             span_start_column: 5,
             span_end_column: 10,
             description: "replace add -> i32 with 0".to_string(),
-            mutated_source: String::new(),
             diff: String::new(),
         })
     }
@@ -578,7 +588,7 @@ mod tests {
             phase,
             duration: Duration::from_secs(1),
             process_status,
-            argv: vec!["rustc".to_string()],
+            argv: Arc::new(vec!["rustc".to_string()]),
             output: String::new(),
         }
     }

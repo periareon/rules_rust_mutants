@@ -179,7 +179,9 @@ fn scenario_json(outcome: &ScenarioOutcome) -> Value {
                 "phase": pr.phase.name(),
                 "duration": pr.duration.as_secs_f64(),
                 "process_status": pr.process_status.as_json(),
-                "argv": pr.argv,
+                // `&*` so serde sees the `Vec`, not the `Arc`: the JSON shape is a
+                // contract and serde_json has no `rc` feature enabled here anyway.
+                "argv": &*pr.argv,
             }))
             .collect::<Vec<_>>(),
     })
@@ -278,7 +280,6 @@ mod tests {
             span_start_column: 5,
             span_end_column: 10,
             description: name.to_string(),
-            mutated_source: String::new(),
             diff: format!("--- test/lib.rs\n+++ {}\n@@ -1,1 +1,1 @@\n-a\n+b\n", name),
         })
     }
@@ -288,7 +289,7 @@ mod tests {
             phase,
             duration: Duration::from_millis(1500),
             process_status,
-            argv: vec!["rustc".to_string()],
+            argv: std::sync::Arc::new(vec!["rustc".to_string()]),
             output: String::new(),
         }
     }

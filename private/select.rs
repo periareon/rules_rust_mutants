@@ -256,7 +256,6 @@ mod tests {
             span_start_column: 1,
             span_end_column: 2,
             description: "mutation".to_string(),
-            mutated_source: String::new(),
             diff: String::new(),
         })
     }
