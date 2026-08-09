@@ -339,6 +339,17 @@ three now fail, and say which one it was.
   It was never released. Replace `ruleset = "rules_rs"` with loading
   `rust_mutation_test` from `@rules_rust_mutants//rs:defs.bzl`.
 
+- **A run with no mutants no longer announces a baseline.** It used to stage a
+  worker tree, prepare an execution and print `Running baseline compile+test...`
+  before discovering it had nothing to evaluate. It now returns as soon as
+  selection comes back empty, and still writes the (empty) `mutants.out`, so a
+  consumer merging shards does not have to special-case the shard whose filters
+  matched nothing.
+
+- **Version 0.69.1 → 0.70.0.** The scoring change above is what the number
+  marks; the migration banner names it as a literal and will keep saying
+  `0.70.0` after the module version moves on.
+
 - **Shard numbers in the output are 1-based.** `Shard 1 of 4` rather than
   `Shard 0 of 4`, matching how Bazel itself talks about shards. Selection is
   unchanged; only the two lines that print it moved. Anything grepping for
