@@ -14,6 +14,7 @@ package(default_visibility = ["//:__subpackages__"])
 # runner grows modules.
 RUNNER_SRCS = [
     "glob.rs",
+    "merge.rs",
     "mutants_json.rs",
     "outcome.rs",
     "plan.rs",
@@ -63,6 +64,12 @@ rust_binary(
     srcs = RUNNER_SRCS,
     crate_root = "runner.rs",
     edition = "2021",
+    # Public, unlike the rest of this package, because `--merge-reports` is a
+    # documented consumer-facing command:
+    # `bazel run @rules_rust_mutants//private:runner -- --merge-reports ...`.
+    # As a campaign runner it is still an implicit dependency of the rule and
+    # not something to depend on directly.
+    visibility = ["//visibility:public"],
     deps = RUNNER_DEPS,
 )
 

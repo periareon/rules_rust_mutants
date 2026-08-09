@@ -141,6 +141,13 @@ the output for `SURVIVED` needs updating.
   into per-mutant slots rather than appended as they finish, so the report reads
   in mutant order however the work was scheduled.
 
+- **`--merge-reports`** turns a sharded campaign's outputs back into one
+  report. `bazel run @rules_rust_mutants//private:runner -- --merge-reports
+  DIR...` reads each shard's `mutants.out` and writes a combined
+  `outcomes.json`, deduplicated category lists and a `summary.md` with the
+  overall score, a per-shard table and every surviving mutant. Diffs and logs
+  stay in their shards, where their names are unique.
+
 - **`console_report`** decides how much of the report reaches stdout:
   `summary` (counts, score, exit code), `missed` (every verdict and the names
   of the missed, timed-out and unviable mutants) or `full` (their diffs too,

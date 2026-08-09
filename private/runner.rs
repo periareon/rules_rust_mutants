@@ -6,6 +6,7 @@
 //! taxonomy cargo-mutants uses.
 
 mod glob;
+mod merge;
 mod mutants_json;
 mod outcome;
 mod plan;
@@ -2832,6 +2833,16 @@ fn bazel_deadline() -> Option<Instant> {
 }
 
 fn run() -> i32 {
+    // A subcommand, checked before anything else: `--merge-reports` reads
+    // shard reports off disk and touches none of the machinery below -- no
+    // runfiles, no sharding handshake, no args file. It is reached with
+    // `bazel run @rules_rust_mutants//private:runner -- --merge-reports ...`,
+    // which is why it is a flag on this binary rather than a target of its own.
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("--merge-reports") {
+        return merge::main(&argv[2..]);
+    }
+
     ensure_external_symlink();
     if let Err(e) = acknowledge_sharding() {
         // Bazel fails the test outright without this handshake, so a failure

@@ -142,6 +142,31 @@ report at all. Skipped mutants are listed in `not_run.txt` and are scored as
 neither caught nor missed — and they fail the target, since `not_run` is in the
 default `fail_on`. A target that cannot finish is not a target that passed.
 
+### Reading a sharded campaign's results
+
+Each shard writes its own `mutants.out` into its own
+`test.outputs/outputs.zip`, which is what makes shards cache independently and
+also what makes twelve of them tedious to read. The runner merges them:
+
+```bash
+# One directory per shard, unzipped anywhere.
+for shard in bazel-testlogs/pkg/my_lib_mutation_test/shard_*_of_8; do
+  unzip -oq "${shard}/test.outputs/outputs.zip" -d "${shard}/test.outputs"
+done
+
+bazel run @rules_rust_mutants//private:runner -- --merge-reports \
+  "${PWD}"/bazel-testlogs/pkg/my_lib_mutation_test/shard_*_of_8/test.outputs \
+  --out "${PWD}/merged-mutants-out"
+```
+
+That writes one `outcomes.json`, one set of category lists, and a `summary.md`
+with the combined score, a per-shard table and every surviving mutant. Diffs
+and per-scenario logs are left where they are: their names are only unique
+within a shard, and `summary.md` says which shard to look in.
+
+Absolute paths, because `bazel run` starts the binary in the runfiles tree
+rather than in your working directory.
+
 ### The tradeoff this design makes
 
 A whole campaign is one Bazel test action. Every mutant is compiled and run by

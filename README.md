@@ -197,6 +197,18 @@ A campaign is one compile-and-test cycle per mutant. Four independent levers:
   changes.
 - `test_timeout_secs` and friends — bound a mutant that loops forever.
 
+Each shard writes its own `mutants.out`. To read them as one campaign, unzip
+each shard's `test.outputs/outputs.zip` and merge them:
+
+```bash
+bazel run @rules_rust_mutants//private:runner -- --merge-reports \
+  "${PWD}"/bazel-testlogs/pkg/my_lib_mutation_test/shard_*_of_8/test.outputs \
+  --out "${PWD}/merged-mutants-out"
+```
+
+That produces one `outcomes.json`, one set of category lists and a `summary.md`
+with the combined score, a per-shard table and every surviving mutant.
+
 If you invoke a mutation test from another test target that has a `shard_count`,
 `unset TEST_SHARD_INDEX TEST_TOTAL_SHARDS TEST_SHARD_STATUS_FILE` first: those
 reach child processes through the environment, and the mutation test would
