@@ -308,6 +308,18 @@ alias(
 )
 
 alias(
+    name = "libc-0.2.182",
+    actual = "@rules_rust_mutants_deps__libc-0.2.182//:libc",
+    tags = ["manual"],
+)
+
+alias(
+    name = "libc",
+    actual = "@rules_rust_mutants_deps__libc-0.2.182//:libc",
+    tags = ["manual"],
+)
+
+alias(
     name = "mutants-0.0.3",
     actual = "@rules_rust_mutants_deps__mutants-0.0.3//:mutants",
     tags = ["manual"],

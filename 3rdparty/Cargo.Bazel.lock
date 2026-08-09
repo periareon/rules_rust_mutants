@@ -188,6 +188,7 @@ dependencies = [
  "jiff",
  "jobserver",
  "lazy_static",
+ "libc",
  "mutants 0.0.3",
  "nextest-metadata",
  "nix 0.30.1",

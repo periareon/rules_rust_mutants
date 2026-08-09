@@ -20,11 +20,20 @@ use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use nix::errno::Errno;
-use nix::sys::signal::{killpg, Signal};
-use nix::unistd::Pid;
-
 use crate::outcome::Exit;
+
+/// The two signals a timeout escalates through.
+///
+/// Named here so the `#[cfg(not(unix))]` build, which has no `libc`, still
+/// compiles against the same `signal_group` signature.
+#[cfg(unix)]
+const SIGTERM: i32 = libc::SIGTERM;
+#[cfg(unix)]
+const SIGKILL: i32 = libc::SIGKILL;
+#[cfg(not(unix))]
+const SIGTERM: i32 = 15;
+#[cfg(not(unix))]
+const SIGKILL: i32 = 9;
 
 /// How long to wait before the first check that a subprocess has finished.
 const WAIT_POLL_MIN: Duration = Duration::from_millis(1);
@@ -63,17 +72,28 @@ pub fn exit_from_status(status: std::process::ExitStatus) -> Exit {
     Exit::Other
 }
 
+/// Send `signal` to the child's whole process group.
+///
+/// `libc::killpg` directly rather than through a wrapper crate: this is the
+/// only libc call the runner makes, and the wrapper's own error enum was the
+/// reason the runner depended on it at all.
 #[cfg(unix)]
-fn signal_group(child: &std::process::Child, signal: Signal) -> Result<(), String> {
-    let pid = Pid::from_raw(
-        i32::try_from(child.id()).map_err(|e| format!("child pid does not fit in i32: {}", e))?,
-    );
-    match killpg(pid, signal) {
-        Ok(()) => Ok(()),
+fn signal_group(child: &std::process::Child, signal: i32) -> Result<(), String> {
+    let pid =
+        i32::try_from(child.id()).map_err(|e| format!("child pid does not fit in i32: {}", e))?;
+
+    // SAFETY: `killpg` has no memory-safety preconditions. `pid` is this
+    // process's own child, made a group leader by `process_group(0)`, so the
+    // group being signalled is one we created.
+    if unsafe { libc::killpg(pid, signal) } == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
         // Already gone. On macOS a dead process can report EPERM instead.
-        Err(Errno::ESRCH) => Ok(()),
-        Err(Errno::EPERM) if cfg!(target_os = "macos") => Ok(()),
-        Err(errno) => Err(format!("failed to signal child process group: {}", errno)),
+        Some(libc::ESRCH) => Ok(()),
+        Some(libc::EPERM) if cfg!(target_os = "macos") => Ok(()),
+        _ => Err(format!("failed to signal child process group: {}", error)),
     }
 }
 
@@ -87,7 +107,7 @@ fn configure_process_group(command: &mut Command) {
 fn configure_process_group(_command: &mut Command) {}
 
 #[cfg(not(unix))]
-fn signal_group(_child: &std::process::Child, _signal: Signal) -> Result<(), String> {
+fn signal_group(_child: &std::process::Child, _signal: i32) -> Result<(), String> {
     Ok(())
 }
 
@@ -117,7 +137,7 @@ impl Drop for ChildGuard {
         // Only the paths that failed reach here with a live child; a scenario
         // that ended normally has already reaped it.
         if matches!(self.0.try_wait(), Ok(None)) {
-            let _ = signal_group(&self.0, Signal::SIGKILL);
+            let _ = signal_group(&self.0, SIGKILL);
             let _ = self.0.wait();
         }
     }
@@ -145,7 +165,7 @@ fn back_off(interval: &mut Duration) {
 
 /// Terminate a child's whole process group, escalating SIGTERM to SIGKILL.
 fn terminate_group(child: &mut std::process::Child) -> Result<(), String> {
-    signal_group(child, Signal::SIGTERM)?;
+    signal_group(child, SIGTERM)?;
 
     let deadline = Instant::now() + TERMINATE_GRACE;
     let mut interval = WAIT_POLL_MIN;
@@ -161,7 +181,7 @@ fn terminate_group(child: &mut std::process::Child) -> Result<(), String> {
         back_off(&mut interval);
     }
 
-    signal_group(child, Signal::SIGKILL)?;
+    signal_group(child, SIGKILL)?;
     child
         .wait()
         .map_err(|e| format!("Failed to reap killed child: {}", e))?;

@@ -24,6 +24,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -34,10 +35,68 @@ pub struct Output {
     pub root: PathBuf,
     log_dir: PathBuf,
     diff_dir: PathBuf,
-    start_time: jiff::Timestamp,
+    start_time: SystemTime,
     /// True when this is under `$TEST_UNDECLARED_OUTPUTS_DIR` and will
     /// therefore be collected by Bazel.
     pub collected_by_bazel: bool,
+}
+
+/// A `SystemTime` as RFC 3339 in UTC, e.g. `2026-08-09T12:34:56.789Z`.
+///
+/// Hand-rolled rather than pulled from a date-time crate. This is the only
+/// place the runner formats a time, and the crate that used to do it brought
+/// the whole IANA time-zone machinery with it.
+///
+/// The output matches what that crate produced, which is what
+/// `mutants.out/outcomes.json` has always contained: a fractional part only
+/// when there is one, with trailing zeros trimmed.
+fn rfc3339_utc(time: SystemTime) -> String {
+    // Before the epoch is not a time this can be asked about -- it is `now()`
+    // at two points in one process -- and a clock that far wrong has bigger
+    // problems than a misformatted field.
+    let since_epoch = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = since_epoch.as_secs() as i64;
+    let nanos = since_epoch.subsec_nanos();
+
+    let days = secs.div_euclid(86_400);
+    let seconds_of_day = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+
+    let mut out = format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        year,
+        month,
+        day,
+        seconds_of_day / 3600,
+        (seconds_of_day % 3600) / 60,
+        seconds_of_day % 60,
+    );
+    if nanos != 0 {
+        let fraction = format!("{:09}", nanos);
+        out.push('.');
+        out.push_str(fraction.trim_end_matches('0'));
+    }
+    out.push('Z');
+    out
+}
+
+/// Howard Hinnant's `civil_from_days`: a day number since 1970-01-01 to a date.
+///
+/// The proleptic Gregorian calendar with no branches for leap years, which is
+/// why it is worth copying rather than reinventing. See
+/// <https://howardhinnant.github.io/date_algorithms.html#civil_from_days>.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let mp = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
 /// Make a mutant name safe to use as a filename.
@@ -85,7 +144,7 @@ impl Output {
             root,
             log_dir,
             diff_dir,
-            start_time: jiff::Timestamp::now(),
+            start_time: SystemTime::now(),
             collected_by_bazel,
         })
     }
@@ -123,7 +182,7 @@ impl Output {
         not_run: &[Arc<Mutant>],
         exit_code: ExitCode,
     ) -> Result<(), String> {
-        let end_time = jiff::Timestamp::now();
+        let end_time = SystemTime::now();
 
         self.write(
             "outcomes.json",
@@ -203,13 +262,13 @@ fn mutant_json(mutant: &Mutant) -> Value {
 
 fn outcomes_json(
     lab: &LabOutcome,
-    start_time: jiff::Timestamp,
-    end_time: jiff::Timestamp,
+    start_time: SystemTime,
+    end_time: SystemTime,
     exit_code: ExitCode,
 ) -> String {
     let value = json!({
-        "start_time": start_time.to_string(),
-        "end_time": end_time.to_string(),
+        "start_time": rfc3339_utc(start_time),
+        "end_time": rfc3339_utc(end_time),
         // Bazel can only report pass/fail, so the code cargo-mutants itself
         // would have returned is recorded here as well as on stdout.
         "exit_code": exit_code as i32,
@@ -268,6 +327,46 @@ mod tests {
     use super::*;
     use crate::outcome::{Exit, Phase, PhaseResult, Scenario, ScenarioOutcome};
     use std::time::Duration;
+
+    fn at(secs: u64, nanos: u32) -> SystemTime {
+        UNIX_EPOCH + Duration::new(secs, nanos)
+    }
+
+    #[test]
+    fn rfc3339_formats_the_epoch() {
+        assert_eq!(rfc3339_utc(at(0, 0)), "1970-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn rfc3339_formats_a_leap_day() {
+        // 2024-02-29T12:34:56Z, the case a hand-rolled calendar gets wrong.
+        assert_eq!(rfc3339_utc(at(1_709_210_096, 0)), "2024-02-29T12:34:56Z");
+    }
+
+    #[test]
+    fn rfc3339_formats_a_turn_of_century_non_leap_year() {
+        // 1900 is not a leap year but 2000 is; 2100-03-01T00:00:00Z is on the
+        // far side of the next century rule.
+        assert_eq!(rfc3339_utc(at(4_107_542_400, 0)), "2100-03-01T00:00:00Z");
+    }
+
+    #[test]
+    fn rfc3339_trims_trailing_zeros_from_the_fraction() {
+        assert_eq!(rfc3339_utc(at(0, 500_000_000)), "1970-01-01T00:00:00.5Z");
+    }
+
+    #[test]
+    fn rfc3339_keeps_full_nanosecond_precision() {
+        assert_eq!(
+            rfc3339_utc(at(0, 123_456_789)),
+            "1970-01-01T00:00:00.123456789Z"
+        );
+    }
+
+    #[test]
+    fn rfc3339_omits_the_fraction_when_there_is_none() {
+        assert!(!rfc3339_utc(at(1_709_210_096, 0)).contains('.'));
+    }
 
     fn mutant(name: &str) -> Arc<Mutant> {
         Arc::new(Mutant {

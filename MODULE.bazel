@@ -51,6 +51,7 @@ use_repo(
     "rules_rust_mutants_deps__jiff-0.1.29",
     "rules_rust_mutants_deps__jobserver-0.1.34",
     "rules_rust_mutants_deps__lazy_static-1.5.0",
+    "rules_rust_mutants_deps__libc-0.2.182",
     "rules_rust_mutants_deps__mutants-0.0.3",
     "rules_rust_mutants_deps__nextest-metadata-0.12.3",
     "rules_rust_mutants_deps__nix-0.30.1",
