@@ -281,7 +281,7 @@ def uses_cc_common_link(rule_attr, toolchain):
         return False
     return bool(getattr(toolchain, "_experimental_use_cc_common_link", False))
 
-def build_mutation_test_crate(ctx, crate, toolchain, label, api):
+def build_mutation_test_crate(ctx, crate, toolchain, label, api, output_hash):
     """Create a test-mode `CrateInfo` used only for canonical arg generation.
 
     This mirrors the crate-level `rust_test(crate = ...)` shape closely enough
@@ -295,11 +295,13 @@ def build_mutation_test_crate(ctx, crate, toolchain, label, api):
         toolchain (rust_toolchain): The resolved Rust toolchain.
         label (Label): The label owning the generated files.
         api (struct): The rules_rust API adapter for this crate.
+        output_hash (str): `determine_output_hash(crate.root, label)`, passed in
+            because `construct_arguments` needs the same value and the function
+            is not cheap enough to call twice.
 
     Returns:
         CrateInfo: A synthetic test crate.
     """
-    output_hash = api.determine_output_hash(crate.root, label)
     placeholder_output = ctx.actions.declare_file(
         "mutation-{hash}/{name}{ext}".format(
             hash = output_hash,
@@ -473,7 +475,15 @@ def compile_model(
             "data": list(crate_attrs.data_files),
         })
 
-    mutation_test_crate = build_mutation_test_crate(ctx, crate, toolchain, label, api)
+    output_hash = api.determine_output_hash(crate.root, label)
+    mutation_test_crate = build_mutation_test_crate(
+        ctx,
+        crate,
+        toolchain,
+        label,
+        api,
+        output_hash,
+    )
     dep_info, build_info, linkstamps = api.collect_deps(
         deps = mutation_test_crate.deps.to_list(),
         proc_macro_deps = mutation_test_crate.proc_macro_deps.to_list(),
@@ -527,7 +537,9 @@ def compile_model(
         dep_info = dep_info,
         linkstamp_outs = linkstamp_outs,
         ambiguous_libs = ambiguous_libs,
-        output_hash = api.determine_output_hash(mutation_test_crate.root, label),
+        # `build_mutation_test_crate` copies `crate.root`, so this is the same
+        # hash it named the placeholder output with.
+        output_hash = output_hash,
         rust_flags = rust_flags,
         out_dir = out_dir,
         build_env_files = build_env_files,
@@ -593,7 +605,16 @@ def compile_model(
         compile_inputs = compile_inputs,
     )
 
-def node_compile_model(ctx, rule_attr, rule_file, rule_files, target, crate, args_writer, api):
+def node_compile_model(
+        ctx,
+        rule_attr,
+        rule_file,
+        rule_files,
+        target,
+        crate,
+        args_writer,
+        api,
+        name_suffix = ""):
     """Reconstruct the rustc invocation for one dependency node.
 
     Unlike `compile_model`, this rebuilds the crate *as itself* — an rlib stays
@@ -618,12 +639,24 @@ def node_compile_model(ctx, rule_attr, rule_file, rule_files, target, crate, arg
         crate (CrateInfo): The node's own crate info.
         args_writer (FilesToRunProvider): The params writer executable.
         api (struct): The rules_rust API adapter for this crate.
+        name_suffix (str): The plan aspect's `mutated_crate_bucket` parameter,
+            which is part of the aspect's identity and therefore has to be part
+            of the generated filenames. See the comment on `name` below.
 
     Returns:
         struct: The generated params file and its compile inputs.
     """
     toolchain = api.find_toolchain(ctx)
+
+    # Two mutation tests whose crates land in different buckets apply two
+    # distinct aspects to a shared dependency, but Bazel derives an
+    # aspect-declared artifact's path from the target and the aspect *class*,
+    # not its parameters. Without a suffix both applications would declare
+    # `<dep>.mutation_node.rustc_params` and the build would fail with two
+    # actions generating one file.
     name = "{}.mutation_node".format(target.label.name)
+    if name_suffix:
+        name += "." + name_suffix
 
     dep_info, build_info, linkstamps = api.collect_deps(
         deps = crate.deps.to_list(),

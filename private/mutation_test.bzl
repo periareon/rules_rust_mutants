@@ -23,8 +23,12 @@ load(
 )
 load(
     ":mutation_plan_aspect.bzl",
+    "MUTATED_CRATE_BUCKETS",
     "MutationCompilePlanInfo",
+    "MutationCrateAttrsInfo",
     "compute_rebuild_set",
+    "crate_attrs_aspect",
+    "mutated_crate_bucket",
 )
 
 # Values accepted by the `fail_on` attribute. The first six match
@@ -160,14 +164,16 @@ def _check_rebuilt_artifacts_have_distinct_destinations(ctx, rebuild_order):
     `.so` rather than through its own rlibs. Rejecting the whole graph turned
     every crate with a proc-macro dependency into an analysis error.
 
-    What is left is the case where *both* copies are rebuilt, which happens
-    when the mutated crate is itself compiled into the exec configuration: the
-    source-sharing rule in `compute_rebuild_set` claims the exec-configuration
-    copy too. There is no correct plan to emit there. The two artifacts have
-    one destination, so one substitution overwrites the other, and if the exec
-    copy feeds a proc-macro then rebuilding it applies the mutation to what the
-    macro *generates* as well -- moving both sides of any assertion that
-    compares them, and scoring the mutant MISSED.
+    What is left is the case where *both* copies are rebuilt. Nothing in the
+    tree produces it any more: node identity is the configured output path, so
+    the exec-configuration copy of the mutated crate is a different node with a
+    different key, and `compute_rebuild_set` follows edges from the mutated node
+    only. It used to happen, because the rebuild set also claimed any node
+    sharing a source file with the mutated crate, which the exec copy always
+    does. This stays as insurance rather than as a live guard: two rebuilds
+    with one destination would have the second silently overwrite the first, so
+    one copy would be linked against an artifact it did not ask for, which is
+    not a failure any downstream check would notice.
 
     `output_path` -- the key the rebuild directory and `--extern=` matching use
     -- is the same file's path under a different prefix, so checking the
@@ -195,6 +201,38 @@ def _check_rebuilt_artifacts_have_distinct_destinations(ctx, rebuild_order):
             )
         seen[node.output_rlocation_path] = node.key
 
+def _check_every_rebuilt_node_was_modeled(ctx, rebuild_order):
+    """The rebuild set must be a subset of what the aspect modelled.
+
+    The aspect skips building a compile model for any node it judged unreachable
+    from the mutated crate, following dependency edges only. `compute_rebuild_set`
+    additionally claims nodes that merely *share a source file* with the mutated
+    crate. Every such node reached here so far also has a dependency edge -- that
+    is what `rust_test(crate = ":lib")` is -- but the two rules are not the same
+    rule, and a node the aspect skipped has no params file for the runner to
+    rebuild it from.
+
+    Rather than emit a plan naming a node that cannot be rebuilt, which the
+    runner would discover as a missing file mid-campaign, say so here.
+    """
+    for node in rebuild_order:
+        if node.modeled:
+            continue
+        fail(
+            ("{target} has to rebuild {node}, but no compile model was built " +
+             "for it: the plan aspect judged it unreachable from {crate} by " +
+             "dependency edges, while the rebuild set claims it. That happens " +
+             "when a target recompiles the mutated crate's sources without " +
+             "depending on it through `crate`, `deps` or `proc_macro_deps`, or " +
+             "when the mutated crate is reached only through an attribute the " +
+             "aspect does not follow. Please report this with the two targets " +
+             "named above.").format(
+                target = ctx.label,
+                node = node.label,
+                crate = ctx.attr.crate.label,
+            ),
+        )
+
 def _check_test_targets_reach_the_crate(ctx, rebuild_order):
     """Every listed target must be affected by the mutation.
 
@@ -218,6 +256,13 @@ def _check_test_targets_reach_the_crate(ctx, rebuild_order):
         else:
             # A wrapper provides no crate of its own; the test binary it drives
             # is somewhere on the other side of it.
+            #
+            # Deliberately not the aspect's `reaches_mutated`, which answers the
+            # same question much more cheaply: that flag is a hash-bucket
+            # over-approximation, and here an over-approximation would let a
+            # genuinely unreachable target through -- exactly the
+            # misconfiguration this check exists to catch. Only wrappers pay for
+            # the flattening, and only one per listed target.
             reachable = False
             for node in plan.nodes.to_list():
                 if node.key in rebuild_keys:
@@ -291,14 +336,18 @@ def _emit_plan(ctx, model):
     # the exec and target configurations stays two distinct nodes. This must be
     # the same expression `_node_key` uses in the aspect.
     mutated_key = model.crate.output.path
-    by_key = {}
-    for node in nodes:
-        by_key[node.key] = node
 
-    mutated_srcs = {src.short_path: True for src in model.crate.srcs.to_list()}
-    rebuild_order = (
-        compute_rebuild_set(nodes, mutated_key, mutated_srcs) if mutated_key in by_key else []
-    )
+    # A membership scan rather than a `{node.key: node}` dict: nothing else
+    # needs the mapping, and building one over the whole reachable graph to ask
+    # a single question is the graph-sized cost this rule keeps trying to avoid.
+    mutated_is_reachable = False
+    for node in nodes:
+        if node.key == mutated_key:
+            mutated_is_reachable = True
+            break
+
+    rebuild_order = compute_rebuild_set(nodes, mutated_key) if mutated_is_reachable else []
+    _check_every_rebuilt_node_was_modeled(ctx, rebuild_order)
     _check_rebuilt_artifacts_have_distinct_destinations(ctx, rebuild_order)
 
     # Each directory holding a replaced artifact needs an overlay: a complete
@@ -329,7 +378,7 @@ def _emit_plan(ctx, model):
                 output_rlocation_path = node.output_rlocation_path,
                 crate_root_path = node.crate_root_path,
                 manifest_dir = node.manifest_dir,
-                direct_dep_keys = list(node.direct_dep_keys),
+                direct_dep_keys = node.direct_dep_keys,
                 params_path = node.params_path,
                 inputs_path = node.inputs_path,
                 rustc_env_path = node.rustc_env_path,
@@ -381,6 +430,36 @@ def _check_crate_is_visible_to_this_entry_point(ctx, crate_plan, api):
         ),
     )
 
+def _check_crate_is_not_an_alias(ctx):
+    """Reject `crate = ":some_alias"`.
+
+    `mutated_crate` is written by the macro from the label the caller spelled,
+    but Bazel resolves an alias before applying an aspect, so the aspect sees --
+    and the plan names -- the *resolved* target. The two never match, nothing in
+    the graph is marked as reaching the mutated crate, and the plan comes out
+    with no modelled nodes at all.
+
+    This is the one thing `mutated_crate` cannot see through, so it is checked
+    here rather than left to the guard in `_emit_plan`, which would name a node
+    instead of the actual mistake.
+    """
+    if not ctx.attr.mutated_crate:
+        return
+    spelled = Label(ctx.attr.mutated_crate)
+    if spelled == ctx.attr.crate.label:
+        return
+    fail(
+        ("{target}'s `crate` is {spelled}, which is an alias for {actual}. " +
+         "`rust_mutation_test` needs the crate itself: Bazel resolves an alias " +
+         "before applying an aspect, so the plan would be built around {actual} " +
+         "while the mutated crate was recorded as {spelled}, and nothing would " +
+         "be rebuilt. Point `crate` at {actual}.").format(
+            target = ctx.label,
+            spelled = spelled,
+            actual = ctx.attr.crate.label,
+        ),
+    )
+
 def rust_mutation_test_impl(ctx, api):
     """Implementation of the `rust_mutation_test` rule, for either ruleset.
 
@@ -393,6 +472,7 @@ def rust_mutation_test_impl(ctx, api):
     """
     crate_plan = ctx.attr.crate[MutationCompilePlanInfo]
     _check_crate_is_visible_to_this_entry_point(ctx, crate_plan, api)
+    _check_crate_is_not_an_alias(ctx)
     model = compile_model(
         ctx = ctx,
         api = api,
@@ -402,8 +482,8 @@ def rust_mutation_test_impl(ctx, api):
         crate_target = ctx.attr.crate,
         args_writer = ctx.executable._mutation_args_writer,
         # The crate is compiled here under *its* configuration, not this rule's.
-        # Only the aspect can see those attributes.
-        crate_attrs = crate_plan.crate_attrs,
+        # Only an aspect can see those attributes.
+        crate_attrs = ctx.attr.crate[MutationCrateAttrsInfo].crate_attrs,
     )
     toolchain = model.toolchain
     _check_toolchain_can_run_what_it_builds(ctx, toolchain)
@@ -632,14 +712,19 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
             ),
             "crate": attr.label(
                 mandatory = True,
-                aspects = [plan_aspect],
+                aspects = [plan_aspect, crate_attrs_aspect],
                 doc = "The `rust_library` crate to mutation-test. " +
                       "The crate's inline `#[cfg(test)]` tests are compiled " +
                       "and run against each mutation." +
                       "\n\n" +
                       "Mutants are compiled the way this target is: its `crate_features`, " +
                       "its `rustc_flags` and its `data` are read from here, so none of them " +
-                      "have to be repeated on the mutation target.",
+                      "have to be repeated on the mutation target." +
+                      "\n\n" +
+                      "This must be the crate itself, not an `alias` for it. Bazel resolves " +
+                      "an alias before applying an aspect, so the plan would be built around " +
+                      "a target the mutation rule never recorded as mutated and nothing " +
+                      "would be rebuilt. An alias here is rejected at analysis time.",
             ),
             "error_values": attr.string_list(
                 doc = "Extra error values to return from functions returning `Result`, e.g. " +
@@ -756,6 +841,22 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                 doc = "Optional cargo-mutants configuration file. " +
                       "It is forwarded as `cargo mutants --config <path>`. " +
                       "If all mutants are filtered out, the target succeeds and reports no mutants.",
+            ),
+            "mutated_crate": attr.string(
+                doc = "Set by the `rust_mutation_test` macro to `crate`'s canonical label; " +
+                      "do not set it by hand. Used to reject an `alias` in `crate`, which " +
+                      "the plan aspect cannot see through.",
+            ),
+            "mutated_crate_bucket": attr.string(
+                values = MUTATED_CRATE_BUCKETS,
+                doc = "Set by the `rust_mutation_test` macro; do not set it by hand." +
+                      "\n\n" +
+                      "A hash of `crate`'s label, which reaches the plan aspect as a " +
+                      "parameter and prunes the compile models built at analysis time down " +
+                      "to the nodes a mutation can reach. Empty -- which is what using the " +
+                      "rule directly rather than through the macro gives -- models the " +
+                      "whole reachable closure instead, which is correct but much more " +
+                      "expensive.",
             ),
             "rustc_flags": attr.string_list(
                 doc = "Additional flags passed through to rustc when compiling the baseline and " +
@@ -995,9 +1096,15 @@ def rust_mutation_test_macro(rule, name, crate, expected_survivors = None, **kwa
     if type(jobs) == "int" and jobs > 1:
         test_tags = caller_tags + ["cpu:{}".format(jobs)]
 
+    # Resolved against the calling package so it is comparable with
+    # `str(target.label)` inside the aspect, which is always canonical.
+    mutated_label = str(native.package_relative_label(crate))
+
     rule(
         name = name,
         crate = crate,
+        mutated_crate = mutated_label,
+        mutated_crate_bucket = mutated_crate_bucket(mutated_label),
         expected_survivors = expected_survivors,
         tags = test_tags,
         **kwargs

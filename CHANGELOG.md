@@ -265,6 +265,40 @@ three now fail, and say which one it was.
 
 ### Changed — smaller behaviour changes
 
+- **Analysis is no longer proportional to the whole dependency closure.** The
+  plan aspect used to build a full rustc compile model — five actions — for
+  every Rust target reachable from `crate` and `test_targets`, when only the
+  handful between the mutated crate and the test binaries is ever rebuilt. It
+  now models only those, which for a crate with a large dependency graph is the
+  difference between hundreds of analysis-time actions per mutation target and
+  a handful.
+
+  Two consequences. The crate's own attributes now reach the rule through a
+  separate, non-propagating aspect instead of riding along on every node in the
+  graph. And the aspect is parameterized by the crate being mutated, so two
+  mutation tests no longer share one analysis of a common dependency — a much
+  smaller cost than the one it removes.
+
+- **`crate = ":an_alias"` is rejected at analysis time.** Bazel resolves an
+  alias before applying an aspect, so the mutation rule recorded the alias while
+  the plan was built around the target behind it, and nothing was rebuilt. Point
+  `crate` at the crate itself.
+
+- **The rebuild set follows dependency edges only.** It used to also claim any
+  node sharing a source file with the mutated crate, which was a proxy for the
+  one edge it could not see: `rust_test(crate = ":lib")` recompiles the
+  library's sources rather than linking its rlib. That edge is now carried
+  explicitly, and the proxy is gone.
+
+  The proxy also fired in two directions nobody wanted. Mutating a
+  `rust_test(crate = ":lib")` claimed `:lib` itself, which is below it and never
+  linked into anything. And mutating a crate that the build compiles for both
+  the exec and the target platform claimed both copies, which share one runfiles
+  path — a configuration the rule rejected outright, and which now works:
+  only the target-platform copy is rebuilt, so a proc-macro keeps generating
+  what it generated from un-mutated sources and a mutation that moves the
+  runtime value is caught.
+
 - **The `ruleset` attribute is gone**, replaced by per-ruleset entry points.
   It was never released. Replace `ruleset = "rules_rs"` with loading
   `rust_mutation_test` from `@rules_rust_mutants//rs:defs.bzl`.

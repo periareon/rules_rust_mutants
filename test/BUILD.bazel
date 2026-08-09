@@ -4,7 +4,6 @@ load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//:defs.bzl", "rust_mutation_test")
 load(
     ":analysis_tests.bzl",
-    "crate_split_across_configurations_test",
     "diff_scoped_baseline_test",
     "unreachable_test_target_test",
 )
@@ -801,21 +800,20 @@ rust_test(
     lint_config = ":mutation_fixture_lints",
 )
 
-# Mutating the shared library itself, which the source-sharing rule pulls into
-# the rebuild set in *both* configurations. The two rebuilds have one runfiles
-# path between them, and rebuilding the exec-configuration copy would feed the
-# mutation into what the proc-macro generates as well.
+# Mutating the shared library itself, which the build compiles for both the
+# exec and the target platform. Only the target-platform copy is rebuilt: the
+# proc-macro keeps generating what it generated from un-mutated sources, so a
+# mutation moves one side of `generated_label_matches_the_runtime_one` and not
+# the other, and is caught.
+#
+# This was rejected at analysis time until the rebuild set stopped keying on
+# shared source files, which claimed the exec-platform copy as well and left
+# two rebuilds pointing at one runfiles path.
 rust_mutation_test(
-    name = "crate_split_across_configurations_subject",
-    crate = ":proc_macro_shared_dep_shared",
-    tags = ["manual"],
-    test_targets = [":proc_macro_shared_dep_example_test"],
-)
-
-crate_split_across_configurations_test(
-    name = "crate_split_across_configurations_test",
+    name = "crate_split_across_configurations_mutation_test",
     size = "small",
-    target_under_test = ":crate_split_across_configurations_subject",
+    crate = ":proc_macro_shared_dep_shared",
+    test_targets = [":proc_macro_shared_dep_example_test"],
 )
 
 rust_mutation_test(
