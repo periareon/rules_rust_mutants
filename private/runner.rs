@@ -2125,6 +2125,11 @@ fn ensure_external_symlink() {
     }
 }
 
+/// Announce the one-release scoring change.
+///
+/// The version in the banner is a historical constant naming the release the
+/// change shipped in, deliberately *not* tied to `//:version.bzl`'s `VERSION`:
+/// it stays "0.70.0" as the module version moves on.
 fn print_migration_banner(lab: &LabOutcome) {
     let legacy = lab.legacy_caught();
     if legacy == lab.caught {
@@ -2444,14 +2449,14 @@ fn select_mutants(
     if let Some(shard) = bazel_shard() {
         let shard = shard?;
         let total = mutants.len();
-        // Numbered as the line just below prints it, rather than 1-based: two
-        // spellings of the same shard in one run's output is worse than odd
-        // English.
-        narrowed_by.push(format!("this is shard {} of {}", shard.k, shard.n));
+        // Reported 1-based, matching how Bazel itself talks about shards
+        // ("shard 2 of 4"); `shard.k` stays 0-based because it indexes the
+        // selection. Both lines below use the same spelling.
+        narrowed_by.push(format!("this is shard {} of {}", shard.k + 1, shard.n));
         mutants = args.sharding.select(shard, mutants);
         println!(
             "Shard {} of {}: evaluating {} of {} mutants.",
-            shard.k,
+            shard.k + 1,
             shard.n,
             mutants.len(),
             total

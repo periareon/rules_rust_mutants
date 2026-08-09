@@ -249,7 +249,23 @@ three now fail, and say which one it was.
   that is still sound: a mutant that was evaluated and survived is a regression
   however few of its siblings ran. `.update` refuses a narrowed run outright.
 
+### Changed — smaller behaviour changes
+
+- **Shard numbers in the output are 1-based.** `Shard 1 of 4` rather than
+  `Shard 0 of 4`, matching how Bazel itself talks about shards. Selection is
+  unchanged; only the two lines that print it moved. Anything grepping for
+  `Shard 0` needs updating.
+
 ### Fixed
+
+- **A crate whose dependencies include a build script failed to build its
+  mutation params under rules_rs.** rules_rs emits build-script outputs as a
+  TreeArtifact (`<crate>_bs.crf`), and the params-writing action deliberately
+  does not declare the compile closure as an input — it only needs the
+  configuration roots out of it. Bazel cannot enumerate a directory the action
+  does not depend on, so the action failed at execution with an expansion
+  error. The roots are now derived without expanding directories, which is
+  equivalent: a directory and every file under it share a root.
 
 - **Any crate with a proc-macro dependency failed analysis.** A proc-macro is
   built for the exec platform and its dependencies come along, so a library

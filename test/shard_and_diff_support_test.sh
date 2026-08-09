@@ -53,7 +53,7 @@ check_sharding() {
       exit 1
     fi
 
-    if ! grep -q "Shard ${k} of ${shards}" <<<"${output}"; then
+    if ! grep -q "Shard $((k + 1)) of ${shards}" <<<"${output}"; then
       echo "${target} shard ${k} did not report which shard it was."
       echo "${output}"
       exit 1

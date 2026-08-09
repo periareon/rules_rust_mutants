@@ -365,10 +365,19 @@ def emit_rustc_params_file(ctx, name, rustc_flags, build_flags_files, compile_in
     # flattened at analysis time just to recover the two or three distinct
     # configuration roots in it. The writer sorts and dedupes what it gets, so
     # the two expansions overlapping is harmless.
+    #
+    # `expand_directories = False` because this action deliberately does *not*
+    # declare the compile closure as an input (see `ctx.actions.run` below).
+    # Bazel can only enumerate a TreeArtifact's children if the action depends
+    # on it, so expanding one here fails at execution time -- which is what
+    # rules_rs build-script outputs (`.../<crate>_bs.crf`) are. Nothing is lost:
+    # `root_path` reads only `File.root.path`, which a directory and every file
+    # under it share.
     writer_args.add_all(
         compile_inputs,
         map_each = root_path,
         uniquify = True,
+        expand_directories = False,
         format_each = "--strip-prefix=%s",
     )
     writer_args.add_all(

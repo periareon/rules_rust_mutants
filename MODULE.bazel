@@ -1,8 +1,9 @@
 """rules_rust_mutants"""
 
+# Keep `version` in lockstep with `VERSION` in //:version.bzl.
 module(
     name = "rules_rust_mutants",
-    version = "0.69.1",
+    version = "0.70.0",
 )
 
 bazel_dep(name = "rules_rust", version = "0.69.0")
