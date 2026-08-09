@@ -116,9 +116,21 @@ fn parse(argv: &[String]) -> Result<EnumerateArgs, String> {
             }
             "--jobs" => {
                 let raw = value(argv, &mut i, flag)?;
-                args.jobs = raw
-                    .parse::<usize>()
-                    .map_err(|_| format!("--jobs must be a non-negative integer, got '{}'", raw))?;
+                args.jobs = match raw.parse::<usize>() {
+                    // `0` is "one per available core" here as it is on a
+                    // campaign, so a target that asked for the machine gets it
+                    // during enumeration too.
+                    Ok(0) => std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(1),
+                    Ok(jobs) => jobs,
+                    Err(_) => {
+                        return Err(format!(
+                            "--jobs must be a non-negative integer, got '{}'",
+                            raw
+                        ))
+                    }
+                };
             }
             "--exclude-re" => args.exclude_re.push(value(argv, &mut i, flag)?),
             "--examine-re" => args.examine_re.push(value(argv, &mut i, flag)?),
@@ -339,6 +351,9 @@ mod tests {
         assert!(flag(&["--source-map", "x"]).is_err());
         assert!(flag(&["--source-map", "x", "--out", "y"]).is_ok());
         assert!(flag(&["--source-map", "x", "--out", "y", "--jobs", "no"]).is_err());
+        // `0` is one per core, never zero enumeration processes.
+        let auto = flag(&["--source-map", "x", "--out", "y", "--jobs", "0"]).expect("jobs = 0");
+        assert!(auto.jobs >= 1, "{}", auto.jobs);
         assert!(flag(&["--nonsense"]).is_err());
     }
 }

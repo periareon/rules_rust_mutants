@@ -19,10 +19,12 @@
 //! executors that motivated this do not have `file`, let alone `zip`.
 //!
 //! Deliberately not supported: compression (on read, a compressed entry is an
-//! error rather than silently wrong data), encryption, and multi-disk
-//! archives. Entries above 4 GiB are refused rather than written truncated.
-//! Zip64 is written only for the end-of-central-directory records, which is
-//! what an archive with more than 65,535 entries or one over 4 GiB needs.
+//! error rather than silently wrong data), encryption, and multi-disk archives.
+//! An entry, or an archive, that would reach 4 GiB is refused rather than
+//! written truncated: entry offsets are 32-bit here, and a wrapped offset
+//! produces an archive that looks well-formed and reads back as garbage. Zip64
+//! is written for the end-of-central-directory records, which is what an
+//! archive with more than 65,535 entries needs.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -87,14 +89,29 @@ pub fn write_dir(dir: &Path, prefix: &str, archive: &Path) -> Result<(), String>
         let content =
             fs::read(&source).map_err(|e| format!("Failed to read {}: {}", source.display(), e))?;
         let size = content.len() as u64;
-        if size > U32_MAX {
+        let name = entry_name(prefix, relative);
+
+        // Compared against the sentinel rather than under it: `0xFFFFFFFF` in a
+        // size or offset field *means* "see the zip64 record", which this does
+        // not write per entry.
+        if size >= U32_MAX {
             return Err(format!(
-                "{} is {} bytes, too large for a zip entry",
+                "{} is {} bytes, which is too large for a zip entry",
                 source.display(),
                 size
             ));
         }
-        let name = entry_name(prefix, relative);
+        // Entry offsets are 32-bit, so an archive that passes 4 GiB would
+        // record wrapped ones -- and an archive whose central directory points
+        // into the middle of somebody else's data reads back as garbage while
+        // looking perfectly well-formed. Refusing is the honest answer.
+        if offset + local_header_len(name.len()) + size >= U32_MAX {
+            return Err(format!(
+                "the archive passes 4 GiB at {}, which is further than an entry offset reaches",
+                source.display()
+            ));
+        }
+
         let crc32 = crc32(&content);
         let local_header_offset = offset;
 
@@ -237,8 +254,11 @@ fn write_end_of_central_directory(
     central_size: u64,
     central_offset: u64,
 ) -> Result<(), String> {
+    // `>=`, not `>`: the all-ones value is the sentinel that says "the real
+    // one is in the zip64 record", so an archive that lands exactly on it
+    // still needs that record written.
     let needs_zip64 =
-        entry_count > u16::MAX as u64 || central_size > U32_MAX || central_offset > U32_MAX;
+        entry_count >= u16::MAX as u64 || central_size >= U32_MAX || central_offset >= U32_MAX;
 
     if needs_zip64 {
         let zip64_eocd_offset = central_offset + central_size;

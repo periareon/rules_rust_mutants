@@ -751,9 +751,23 @@ fn render_compile_params(params: &[String], mutated_root: &Path) -> Vec<String> 
 /// Recognises the option however it is spelled: `-Clto`, `-Clto=thin`,
 /// `-C lto=fat`, `--codegen lto`. `-Clinker-plugin-lto` is a different option
 /// and deliberately does not match.
+///
+/// `-Clto=off` and its synonyms are LTO being switched *off*, and must not
+/// match: rules_rust writes that spelling out whenever the `lto` build setting
+/// is set to `off`, so treating it as LTO would turn incremental compilation
+/// off for exactly the builds that asked for no LTO -- while printing that the
+/// crate builds with it.
 fn requests_lto(params: &[String]) -> bool {
+    /// rustc's spellings of "no", from `parse_lto` in the compiler's option
+    /// parsing. Anything else after `lto=` is a mode that does something.
+    const DISABLED: &[&str] = &["off", "no", "n", "false", "0"];
+
     fn names_lto(value: &str) -> bool {
-        value == "lto" || value.starts_with("lto=")
+        match value.split_once('=') {
+            Some(("lto", mode)) => !DISABLED.contains(&mode),
+            Some(_) => false,
+            None => value == "lto",
+        }
     }
 
     let mut expecting_codegen_value = false;
@@ -3767,6 +3781,21 @@ mod tests {
             vec!["--crate-name=x", "-Clto=thin", "--edition=2021"],
         ] {
             let params: Vec<String> = params.iter().map(|p| (*p).to_string()).collect();
+            assert!(requests_lto(&params), "{:?}", params);
+        }
+    }
+
+    #[test]
+    fn lto_switched_off_is_not_lto() {
+        // rules_rust writes this out whenever its `lto` build setting is
+        // `off`, so reading it as LTO would disable incremental compilation
+        // for the builds that explicitly asked for none.
+        for mode in ["off", "no", "n", "false", "0"] {
+            let params = vec![format!("-Clto={}", mode)];
+            assert!(!requests_lto(&params), "{:?}", params);
+        }
+        for mode in ["thin", "fat", "yes", "y", "true"] {
+            let params = vec![format!("-Clto={}", mode)];
             assert!(requests_lto(&params), "{:?}", params);
         }
     }

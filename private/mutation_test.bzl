@@ -536,7 +536,13 @@ def _enumerate_mutants(ctx, model, cargo_mutants_tool):
     ctx.actions.run(
         outputs = [mutants_list],
         inputs = inputs,
-        tools = [toolchain.cargo, cargo_mutants_tool],
+        # `files_to_run`, not the bare executables: a toolchain built with
+        # `experimental_link_std_dylib` leaves them needing their own runfiles,
+        # and an action missing those fails to load libstd.
+        tools = [
+            ctx.attr._cargo_mutants[DefaultInfo].files_to_run,
+            toolchain.cargo,
+        ],
         executable = ctx.executable._mutation_runner,
         arguments = [args],
         mnemonic = "RustMutantList",
