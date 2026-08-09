@@ -1237,15 +1237,15 @@ fn scenario_reserve(baseline: &ScenarioOutcome, workers: usize) -> Duration {
 /// stopped it. `None` means the scenario never started.
 type ScenarioSlot = Mutex<Option<Result<Vec<PhaseResult>, String>>>;
 
-fn run_mutation_campaign<F>(
-    mutants: &[Arc<Mutant>],
-    timeout_options: &TimeoutOptions,
-    deadline: Option<Instant>,
-    jobs: usize,
-    execute: F,
-) -> Result<CampaignOutput, String>
+/// Run the baseline and reject it if it says nothing useful.
+///
+/// Separate from the campaign so that it can start on worker 0 while the other
+/// workers' trees are still being staged. Its error strings are the campaign's
+/// user-facing diagnosis of a broken setup and are asserted verbatim by
+/// `//test:baseline_failure_handling_test`.
+fn run_baseline<F>(timeout_options: &TimeoutOptions, execute: F) -> Result<ScenarioOutcome, String>
 where
-    F: Fn(Option<&Mutant>, usize, Timeouts, usize) -> Result<Vec<PhaseResult>, String> + Sync,
+    F: Fn(Option<&Mutant>, usize, Timeouts, usize) -> Result<Vec<PhaseResult>, String>,
 {
     // The baseline runs alone, on worker 0: everything else is scaled from how
     // long it took, and it is the thing that proves the setup works at all.
@@ -1267,7 +1267,25 @@ tests are not `#[test]` functions and it needs `use_libtest_harness = False`."
                 .to_string(),
         );
     }
+    Ok(baseline)
+}
 
+/// Evaluate every mutant against an already-run baseline.
+///
+/// The baseline is outcome zero and stays there: `mutants.out` and the printed
+/// report both read in scenario order, and upstream's `outcomes.json` puts it
+/// first.
+fn run_mutation_campaign<F>(
+    baseline: ScenarioOutcome,
+    mutants: &[Arc<Mutant>],
+    timeout_options: &TimeoutOptions,
+    deadline: Option<Instant>,
+    jobs: usize,
+    execute: F,
+) -> Result<CampaignOutput, String>
+where
+    F: Fn(Option<&Mutant>, usize, Timeouts, usize) -> Result<Vec<PhaseResult>, String> + Sync,
+{
     // Mutant timeouts are scaled from how long the baseline tests took, so
     // this can only be computed once the baseline has run.
     let mutant_timeouts = Timeouts::from_baseline(
@@ -1584,9 +1602,39 @@ struct PlanExecution<'a> {
     /// time, so parallel scenarios cannot share one: two workers would
     /// overwrite each other's staged source and then score whichever mutation
     /// happened to be on disk when rustc ran.
+    ///
+    /// Worker 0 is staged first and the rest are appended once the baseline
+    /// has run against it; see `StagedWorker`.
     stages: Vec<Stage>,
     /// Per worker, then per node in `rebuild_order`.
     node_setup: Vec<Vec<NodeSetup>>,
+    /// Per node, in `rebuild_order`. Borrowed from the `PlanPreparation` that
+    /// loaded them, since they do not vary by worker.
+    node_envs: &'a [HashMap<String, String>],
+}
+
+/// One worker's staged tree and the per-node invocations against it.
+struct StagedWorker {
+    stage: Stage,
+    node_setup: Vec<NodeSetup>,
+}
+
+/// Everything a plan needs that is the same for every worker.
+///
+/// Split out from staging so that worker 0 can be staged on its own and the
+/// baseline run against it while the remaining workers are still being built.
+/// Staging is a full copy of the compile inputs plus a symlink mirror of the
+/// runfiles, and under `jobs` there are several of them contending for the same
+/// disk; the baseline is dead time that they fit inside.
+struct PlanPreparation<'a> {
+    rustc: &'a Path,
+    plan: &'a Plan,
+    stage_root: PathBuf,
+    cwd: PathBuf,
+    workspace: String,
+    runfiles_source: RunfilesSource,
+    /// Per node, in `rebuild_order`.
+    node_params: Vec<Vec<String>>,
     /// Per node, in `rebuild_order`.
     node_envs: Vec<HashMap<String, String>>,
 }
@@ -1616,12 +1664,10 @@ struct NodeSetup {
 /// A tree is a full copy of the compile inputs plus a symlink mirror of the
 /// consumer's runfiles, and the trees are independent of each other. Building
 /// them one after another leaves the campaign waiting on N trees before the
-/// baseline can start, which under `jobs` is most of the setup cost.
+/// first mutant can start, which under `jobs` is most of the setup cost.
 ///
-/// The baseline still waits for all N rather than starting on the first: the
-/// handoff that would let it overlap has to reach into the campaign loop, and
-/// with the trees built in parallel there is only one tree's worth of time left
-/// to hide.
+/// `run` stages worker 0 on its own and calls this for the rest, so what is
+/// left of the wait happens while the baseline is running.
 fn build_per_worker<T, F>(workers: usize, build: F) -> Result<Vec<T>, String>
 where
     T: Send,
@@ -1643,26 +1689,13 @@ where
     })
 }
 
-impl<'a> PlanExecution<'a> {
-    fn prepare(
-        rustc: &'a Path,
-        plan: &'a Plan,
-        stage_root: &Path,
-        workers: usize,
-    ) -> Result<Self, String> {
+impl<'a> PlanPreparation<'a> {
+    /// Load everything that does not depend on which worker will use it.
+    fn new(rustc: &'a Path, plan: &'a Plan, stage_root: &Path) -> Result<Self, String> {
         let cwd = std::env::current_dir()
             .map_err(|e| format!("Failed to read current directory: {}", e))?;
         let workspace = test_workspace(&cwd);
         let runfiles_source = runfiles_source(&cwd)?;
-        let stages = build_per_worker(workers.max(1), |worker| {
-            Stage::create(
-                &stage_root.join(format!("worker{}", worker)),
-                plan,
-                &cwd,
-                &runfiles_source,
-                &workspace,
-            )
-        })?;
 
         let mut node_params = Vec::with_capacity(plan.rebuild_order.len());
         let mut node_envs = Vec::with_capacity(plan.rebuild_order.len());
@@ -1681,49 +1714,87 @@ impl<'a> PlanExecution<'a> {
             );
         }
 
-        let mut node_setup = Vec::with_capacity(stages.len());
-        for stage in &stages {
-            let mut setup = Vec::with_capacity(plan.rebuild_order.len());
-            for (index, node) in plan.rebuild_order.iter().enumerate() {
-                let output = stage.artifact(&node.output_path);
-                if let Some(parent) = output.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
-                }
-                let params = stage.rewrite_params(
-                    &node_params[index],
-                    &stage.crate_root(&node.crate_root_path),
-                );
-
-                // `-o` fully determines the artifact: `mutation_args_writer.rs`
-                // strips `--emit=`, and with no `--emit` rustc produces a
-                // single link output. rustc warns that it is ignoring
-                // `-Cextra-filename` because of `-o`, which is expected and
-                // harmless -- the name comes from `-o` and matches the
-                // original. `-Cmetadata`, which is what dependents' Strict
-                // Version Hashes actually check, is untouched.
-                let mut argv = vec![rustc.display().to_string()];
-                argv.extend(params.iter().cloned());
-                argv.push("-o".to_string());
-                argv.push(output.display().to_string());
-
-                setup.push(NodeSetup {
-                    params,
-                    output,
-                    manifest_dir: stage.manifest_dir(&node.manifest_dir),
-                    argv: Arc::new(argv),
-                });
-            }
-            node_setup.push(setup);
-        }
-
-        Ok(PlanExecution {
+        Ok(PlanPreparation {
             rustc,
             plan,
-            stages,
-            node_setup,
+            stage_root: stage_root.to_path_buf(),
+            cwd,
+            workspace,
+            runfiles_source,
+            node_params,
             node_envs,
         })
+    }
+
+    /// Build one worker's tree and resolve every node's invocation against it.
+    fn stage_worker(&self, worker: usize) -> Result<StagedWorker, String> {
+        let stage = Stage::create(
+            &self.stage_root.join(format!("worker{}", worker)),
+            self.plan,
+            &self.cwd,
+            &self.runfiles_source,
+            &self.workspace,
+        )?;
+
+        let mut node_setup = Vec::with_capacity(self.plan.rebuild_order.len());
+        for (index, node) in self.plan.rebuild_order.iter().enumerate() {
+            let output = stage.artifact(&node.output_path);
+            if let Some(parent) = output.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create {}: {}", parent.display(), e))?;
+            }
+            let params = stage.rewrite_params(
+                &self.node_params[index],
+                &stage.crate_root(&node.crate_root_path),
+            );
+
+            // `-o` fully determines the artifact: `mutation_args_writer.rs`
+            // strips `--emit=`, and with no `--emit` rustc produces a single
+            // link output. rustc warns that it is ignoring `-Cextra-filename`
+            // because of `-o`, which is expected and harmless -- the name comes
+            // from `-o` and matches the original. `-Cmetadata`, which is what
+            // dependents' Strict Version Hashes actually check, is untouched.
+            let mut argv = vec![self.rustc.display().to_string()];
+            argv.extend(params.iter().cloned());
+            argv.push("-o".to_string());
+            argv.push(output.display().to_string());
+
+            node_setup.push(NodeSetup {
+                params,
+                output,
+                manifest_dir: stage.manifest_dir(&node.manifest_dir),
+                argv: Arc::new(argv),
+            });
+        }
+
+        Ok(StagedWorker { stage, node_setup })
+    }
+
+    /// A `PlanExecution` over the workers staged so far.
+    fn execution(&'a self, staged: Vec<StagedWorker>) -> PlanExecution<'a> {
+        let mut stages = Vec::with_capacity(staged.len());
+        let mut node_setup = Vec::with_capacity(staged.len());
+        for worker in staged {
+            stages.push(worker.stage);
+            node_setup.push(worker.node_setup);
+        }
+        PlanExecution {
+            rustc: self.rustc,
+            plan: self.plan,
+            stages,
+            node_setup,
+            node_envs: &self.node_envs,
+        }
+    }
+}
+
+impl PlanExecution<'_> {
+    /// Take on workers staged after the baseline started.
+    fn add_workers(&mut self, staged: Vec<StagedWorker>) {
+        for worker in staged {
+            self.stages.push(worker.stage);
+            self.node_setup.push(worker.node_setup);
+        }
     }
 }
 
@@ -2826,48 +2897,61 @@ fn run() -> i32 {
 
     // Exactly one of the two paths is set up: the plan path rebuilds a graph
     // and runs real test targets, the single-crate path compiles the crate's
-    // own test binary. Both stage one tree per worker, once for the campaign.
-    let mut execution = None;
-    let mut crate_execution = None;
+    // own test binary. Both stage one tree per worker.
+    //
+    // Only worker 0 is staged here. The rest are built further down, while the
+    // baseline is running against worker 0: staging is a full copy of the
+    // compile inputs and under `jobs` there are several of them contending for
+    // one disk, and the baseline is dead time they fit inside.
+    let mut preparation = None;
+    let mut crate_input_paths = Vec::new();
     if plan.is_multi_node() {
-        execution = Some(bail!(PlanExecution::prepare(
+        preparation = Some(bail!(PlanPreparation::new(
             &args.rustc,
             &plan,
             &scratch_root.0.join("stage"),
-            workers,
         )));
     } else {
-        let input_paths = bail!(read_input_paths(&args, &source_paths));
-        let crate_workers = bail!(build_per_worker(workers, |worker| {
-            let tree = SourceTree::create(
-                &scratch_root.0.join(format!("tree{}", worker)),
-                &input_paths,
-            )?;
-            let worker_params = render_compile_params(&params, &tree.path(&args.crate_root));
+        crate_input_paths = bail!(read_input_paths(&args, &source_paths));
+    }
 
-            let mut compile_argv = vec![args.rustc.display().to_string()];
-            compile_argv.extend(worker_params.iter().cloned());
-            compile_argv.push("-o".to_string());
-            compile_argv.push(tree.output.display().to_string());
+    let stage_crate_worker = |worker: usize| -> Result<CrateWorker, String> {
+        let tree = SourceTree::create(
+            &scratch_root.0.join(format!("tree{}", worker)),
+            &crate_input_paths,
+        )?;
+        let worker_params = render_compile_params(&params, &tree.path(&args.crate_root));
 
-            let mut test_argv = vec![tree.output.display().to_string()];
-            test_argv.extend(args.test_args.iter().cloned());
+        let mut compile_argv = vec![args.rustc.display().to_string()];
+        compile_argv.extend(worker_params.iter().cloned());
+        compile_argv.push("-o".to_string());
+        compile_argv.push(tree.output.display().to_string());
 
-            Ok(CrateWorker {
-                params: worker_params,
-                manifest_dir: tree.path(&args.manifest_dir),
-                compile_argv: Arc::new(compile_argv),
-                test_argv: Arc::new(test_argv),
-                tree,
-            })
-        }));
-        crate_execution = Some(CrateExecution {
+        let mut test_argv = vec![tree.output.display().to_string()];
+        test_argv.extend(args.test_args.iter().cloned());
+
+        Ok(CrateWorker {
+            params: worker_params,
+            manifest_dir: tree.path(&args.manifest_dir),
+            compile_argv: Arc::new(compile_argv),
+            test_argv: Arc::new(test_argv),
+            tree,
+        })
+    };
+
+    let mut execution = match &preparation {
+        Some(preparation) => Some(preparation.execution(vec![bail!(preparation.stage_worker(0))])),
+        None => None,
+    };
+    let mut crate_execution = match &preparation {
+        Some(_) => None,
+        None => Some(CrateExecution {
             rustc: &args.rustc,
             rustc_env: &rustc_env,
             test_args: &args.test_args,
-            workers: crate_workers,
-        });
-    }
+            workers: vec![bail!(stage_crate_worker(0))],
+        }),
+    };
     let workspace = test_workspace(&cwd.clone().unwrap_or_default());
     let infra = bail!(InfraFailures::new(&args.infra_failure_patterns));
     let run_options = RunOptions {
@@ -2898,7 +2982,87 @@ fn run() -> i32 {
     let deadline = bazel_deadline();
 
     println!("Running baseline compile+test...");
+
+    // The baseline runs on worker 0 while workers 1..N are staged around it.
+    // Two results come out: the baseline's, and whatever staging produced. A
+    // staging failure is held until the baseline has been judged, because a
+    // broken setup is much more likely to show up as a baseline failure and
+    // that is the diagnosis worth printing.
+    let mut staged_extra_plan = Vec::new();
+    let mut staged_extra_crate = Vec::new();
+    let mut staging_error = None;
+    let baseline = std::thread::scope(|scope| {
+        let staging = scope.spawn(
+            || -> Result<(Vec<StagedWorker>, Vec<CrateWorker>), String> {
+                match &preparation {
+                    Some(preparation) => {
+                        let staged = build_per_worker(workers.saturating_sub(1), |index| {
+                            preparation.stage_worker(index + 1)
+                        })?;
+                        Ok((staged, Vec::new()))
+                    }
+                    None => {
+                        let staged = build_per_worker(workers.saturating_sub(1), |index| {
+                            stage_crate_worker(index + 1)
+                        })?;
+                        Ok((Vec::new(), staged))
+                    }
+                }
+            },
+        );
+
+        let baseline = run_baseline(&args.timeouts, |mutation, index, timeouts, worker| {
+            run_one_scenario(
+                mutation,
+                index,
+                timeouts,
+                worker,
+                &output,
+                &sources,
+                execution.as_ref(),
+                crate_execution.as_ref(),
+                &run_options,
+            )
+        });
+
+        match staging.join() {
+            Ok(Ok((plan_workers, crate_workers))) => {
+                staged_extra_plan = plan_workers;
+                staged_extra_crate = crate_workers;
+            }
+            Ok(Err(e)) => staging_error = Some(e),
+            Err(_) => staging_error = Some("A staging worker panicked".to_string()),
+        }
+        baseline
+    });
+
+    let baseline = match baseline.and_then(|baseline| match staging_error {
+        Some(e) => Err(e),
+        None => Ok(baseline),
+    }) {
+        Ok(baseline) => baseline,
+        Err(e) => {
+            eprintln!("{}", e);
+            // A broken baseline is not a mutation result; report upstream's
+            // dedicated code rather than pretending the campaign ran.
+            println!(
+                "MUTANTS_EXIT_CODE: {} ({})",
+                ExitCode::BaselineFailed as i32,
+                ExitCode::BaselineFailed.name()
+            );
+            return 1;
+        }
+    };
+
+    if let Some(execution) = execution.as_mut() {
+        execution.add_workers(staged_extra_plan);
+    }
+    if let Some(crate_execution) = crate_execution.as_mut() {
+        crate_execution.workers.extend(staged_extra_crate);
+    }
+
     let campaign = match run_mutation_campaign(
+        baseline,
         &mutants,
         &args.timeouts,
         deadline,
@@ -2920,8 +3084,9 @@ fn run() -> i32 {
         Ok(campaign) => campaign,
         Err(e) => {
             eprintln!("{}", e);
-            // A broken baseline is not a mutation result; report upstream's
-            // dedicated code rather than pretending the campaign ran.
+            // An infrastructure error partway through is not a mutation result
+            // either; report the same dedicated code as a broken baseline
+            // rather than pretending the campaign produced a verdict.
             println!(
                 "MUTANTS_EXIT_CODE: {} ({})",
                 ExitCode::BaselineFailed as i32,
@@ -3306,12 +3471,30 @@ mod tests {
         assert_eq!(rendered[1], "--crate-name=my_crate");
     }
 
+    /// Run the baseline and then the campaign, as `run` does.
+    ///
+    /// `run` keeps the two apart so the baseline can overlap staging; these
+    /// tests are about what the pair produces together.
+    fn run_campaign_from_scratch<F>(
+        mutants: &[Arc<Mutant>],
+        timeout_options: &TimeoutOptions,
+        deadline: Option<Instant>,
+        jobs: usize,
+        execute: F,
+    ) -> Result<CampaignOutput, String>
+    where
+        F: Fn(Option<&Mutant>, usize, Timeouts, usize) -> Result<Vec<PhaseResult>, String> + Sync,
+    {
+        let baseline = run_baseline(timeout_options, &execute)?;
+        run_mutation_campaign(baseline, mutants, timeout_options, deadline, jobs, execute)
+    }
+
     /// Run a sequential campaign with no deadline and default timeouts.
     fn campaign<F>(mutants: &[Arc<Mutant>], execute: F) -> Result<CampaignOutput, String>
     where
         F: Fn(Option<&Mutant>, usize, Timeouts, usize) -> Result<Vec<PhaseResult>, String> + Sync,
     {
-        run_mutation_campaign(mutants, &TimeoutOptions::default(), None, 1, execute)
+        run_campaign_from_scratch(mutants, &TimeoutOptions::default(), None, 1, execute)
     }
 
     /// Hand out prepared scenario results in order, from any worker.
@@ -3456,7 +3639,7 @@ mod tests {
             Ok(passing()),
         ]);
 
-        run_mutation_campaign(
+        run_campaign_from_scratch(
             &mutants,
             &TimeoutOptions::default(),
             None,
@@ -3491,7 +3674,7 @@ mod tests {
         let mutants = vec![sample_mutant("src/lib.rs"), sample_mutant("src/other.rs")];
         // Already in the past, so no mutant should start.
         let deadline = Instant::now() - Duration::from_secs(1);
-        let campaign = run_mutation_campaign(
+        let campaign = run_campaign_from_scratch(
             &mutants,
             &TimeoutOptions::default(),
             Some(deadline),
@@ -3510,7 +3693,7 @@ mod tests {
     fn a_distant_deadline_runs_every_mutant() {
         let mutants = vec![sample_mutant("src/lib.rs"), sample_mutant("src/other.rs")];
         let deadline = Instant::now() + Duration::from_secs(3600);
-        let campaign = run_mutation_campaign(
+        let campaign = run_campaign_from_scratch(
             &mutants,
             &TimeoutOptions::default(),
             Some(deadline),
@@ -3770,7 +3953,7 @@ mod tests {
         let workers = 4;
         let seen_workers: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
 
-        let campaign = run_mutation_campaign(
+        let campaign = run_campaign_from_scratch(
             &mutants,
             &TimeoutOptions::default(),
             None,
@@ -3819,7 +4002,7 @@ mod tests {
         let mutants: Vec<Arc<Mutant>> = (0..8)
             .map(|i| sample_mutant(&format!("src/lib{}.rs", i)))
             .collect();
-        let result = run_mutation_campaign(
+        let result = run_campaign_from_scratch(
             &mutants,
             &TimeoutOptions::default(),
             None,
