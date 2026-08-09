@@ -30,7 +30,6 @@ load(
     "rlocation_path",
     "stripped_path",
 )
-load(":rust_apis.bzl", "RULES_RS_API", "RULES_RUST_API")
 
 MutationCompilePlanInfo = provider(
     doc = "The compile nodes reachable from a target, in dependency order.",
@@ -39,6 +38,9 @@ MutationCompilePlanInfo = provider(
                        "rustc argument construction. `rust_mutation_test` has " +
                        "no other way to see them, since they belong to the " +
                        "target named by `crate` rather than to itself.",
+        "kind": "str: `ctx.rule.kind` of the visited target, named in the " +
+                "diagnostic for a crate that provides no `CrateInfo` the " +
+                "loaded entry point can see.",
         "node": "struct: this target's node, or None if it is not a Rust crate.",
         "nodes": "depset[struct]: all reachable nodes, postorder (deps first).",
     },
@@ -107,7 +109,17 @@ def _collect_transitive(ctx):
                 nodes.append(dep[MutationCompilePlanInfo].nodes)
     return nodes
 
-def _mutation_plan_aspect_impl(target, ctx, api):
+def mutation_plan_aspect_impl(target, ctx, api):
+    """The aspect body, shared by both rulesets.
+
+    Args:
+        target (Target): The visited target.
+        ctx (ctx): The aspect context.
+        api (struct): The rules_rust API adapter this variant is built around.
+
+    Returns:
+        list: A single `MutationCompilePlanInfo`.
+    """
     transitive_nodes = _collect_transitive(ctx)
 
     crate_info = None
@@ -121,6 +133,7 @@ def _mutation_plan_aspect_impl(target, ctx, api):
         # than stopping: the inner test binary is on the other side.
         return [MutationCompilePlanInfo(
             crate_attrs = crate_rule_attrs(ctx),
+            kind = ctx.rule.kind,
             node = None,
             nodes = depset(transitive = transitive_nodes, order = "postorder"),
         )]
@@ -193,17 +206,26 @@ def _mutation_plan_aspect_impl(target, ctx, api):
     # order the runner must recompile in — no topological sort needed.
     return [MutationCompilePlanInfo(
         crate_attrs = crate_rule_attrs(ctx),
+        kind = ctx.rule.kind,
         node = node,
         nodes = depset([node], transitive = transitive_nodes, order = "postorder"),
     )]
 
-def _rules_rust_mutation_plan_aspect_impl(target, ctx):
-    return _mutation_plan_aspect_impl(target, ctx, RULES_RUST_API)
+def make_mutation_plan_aspect(implementation, api):
+    """Build the plan aspect for one ruleset.
 
-def _rules_rs_mutation_plan_aspect_impl(target, ctx):
-    return _mutation_plan_aspect_impl(target, ctx, RULES_RS_API)
+    Called from the per-ruleset leaf files rather than here, so that loading one
+    ruleset's entry point never loads the other's adapter.
 
-def _mutation_plan_aspect(implementation, api):
+    Args:
+        implementation (callable): A one-line wrapper the leaf defines around
+            `mutation_plan_aspect_impl`, binding `api`. Bazel requires the
+            aspect implementation to be a top-level function.
+        api (struct): The rules_rust API adapter this variant is built around.
+
+    Returns:
+        Aspect: The plan aspect.
+    """
     return aspect(
         implementation = implementation,
         attr_aspects = _ASPECT_ATTRS,
@@ -221,16 +243,6 @@ def _mutation_plan_aspect(implementation, api):
             config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
         ],
     )
-
-mutation_plan_aspect = _mutation_plan_aspect(
-    _rules_rust_mutation_plan_aspect_impl,
-    RULES_RUST_API,
-)
-
-rules_rs_mutation_plan_aspect = _mutation_plan_aspect(
-    _rules_rs_mutation_plan_aspect_impl,
-    RULES_RS_API,
-)
 
 def compute_rebuild_set(nodes, mutated_key, mutated_srcs):
     """Nodes that must be recompiled when `mutated_key`'s crate is mutated.

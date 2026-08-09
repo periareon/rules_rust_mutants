@@ -41,8 +41,8 @@ denominator printed.
 Current behaviour:
 
 - `fail_on` selects which outcomes fail the Bazel target. The default,
-  `["missed", "timeout"]`, fails on surviving mutants and on timeouts and
-  tolerates unviable ones.
+  `["missed", "timeout", "not_run"]`, fails on surviving mutants, on timeouts
+  and on mutants the Bazel deadline never got to; it tolerates unviable ones.
 - Baseline and infrastructure failures fail the Bazel test immediately; they
   are not mutation results.
 - Every run prints `MUTANTS_EXIT_CODE`, the exit code cargo-mutants itself
@@ -88,12 +88,12 @@ rust_mutation_test(
 )
 ```
 
-For a crate built with `rules_rs`, load its wrapper and select the matching
-provider/toolchain adapter:
+For a crate built with `rules_rs`, load `rust_mutation_test` from
+`@rules_rust_mutants//rs:defs.bzl` instead:
 
 ```python
 load("@rules_rs//rs:rust_library.bzl", "rust_library")
-load("@rules_rust_mutants//:defs.bzl", "rust_mutation_test")
+load("@rules_rust_mutants//rs:defs.bzl", "rust_mutation_test")
 
 rust_library(
     name = "my_lib",
@@ -103,12 +103,20 @@ rust_library(
 rust_mutation_test(
     name = "my_lib_mutation_test",
     crate = ":my_lib",
-    ruleset = "rules_rs",
 )
 ```
 
-`ruleset` must match the repository that created the crate's `CrateInfo`.
-Omit it for `rules_rust`; set it to `"rules_rs"` for `rules_rs` wrappers.
+The entry point has to match the repository that created the crate's
+`CrateInfo`: Bazel provider and toolchain identities include the repository
+that defines them, so a crate built by one ruleset is invisible to the other.
+Loading the wrong one fails at analysis with a message naming the right one.
+
+This is a load path rather than an attribute because loading `//rs:defs.bzl` is
+what fetches rules_rs's patched `rules_rust` repository — a consumer on stock
+`rules_rust` never pays for it. It also means the rules_rs flavour effectively
+requires bzlmod: under WORKSPACE, `rust_mutation_dependencies()` fetches a
+hard-coded archive that has to be kept equal to the pinned rules_rs release's
+own extension pin by hand.
 
 Run:
 
@@ -138,7 +146,7 @@ rust_mutation_test(
 ```
 
 Accepted values are `missed`, `timeout`, `unviable`, `failure`, `caught` and
-`success`. The default is `["missed", "timeout"]`.
+`success`, plus `not_run`. The default is `["missed", "timeout", "not_run"]`.
 
 `allow_survivors = True` is the deprecated spelling of "remove `missed` from
 `fail_on`". Starlark cannot distinguish an unset `fail_on` from one set to its

@@ -73,10 +73,13 @@ rust_mutation_test(
 )
 ```
 
-For `rules_rs`, load the crate rule from `@rules_rs` and add
-`ruleset = "rules_rs"` to `rust_mutation_test`. The selector is necessary
-because Bazel providers and toolchains from the upstream and patched
-`rules_rust` repositories have distinct identities.
+For `rules_rs`, load the crate rule from `@rules_rs` and `rust_mutation_test`
+from `@rules_rust_mutants//rs:defs.bzl`. Which entry point a crate needs is not
+a choice: Bazel providers and toolchains from the upstream and patched
+`rules_rust` repositories have distinct identities, so a crate built by one is
+invisible to the other, and loading the wrong one fails at analysis with a
+message naming the right one. Loading `//rs:defs.bzl` is also what fetches the
+patched repository, so a consumer on stock `rules_rust` never pays for it.
 
 ```bash
 bazel test //:my_lib_mutation_test --test_output=all

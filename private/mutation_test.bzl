@@ -6,6 +6,13 @@ reports which mutations are caught by the test suite.
 
 The compile-model construction lives in `mutation_compile.bzl`, shared with the
 aspect that walks the dependency graph.
+
+Nothing here names a ruleset. The rule, the aspect it applies and the macro
+wrapping it are all built by factories that take an API adapter, and the two
+adapters are instantiated in `mutation_test_rules_rust.bzl` and
+`mutation_test_rules_rs.bzl`. That is what keeps `@rules_rs_rules_rust` out of a
+stock-`rules_rust` consumer's dependency graph: loading one leaf never loads the
+other's adapter.
 """
 
 load(
@@ -18,10 +25,7 @@ load(
     ":mutation_plan_aspect.bzl",
     "MutationCompilePlanInfo",
     "compute_rebuild_set",
-    "mutation_plan_aspect",
-    "rules_rs_mutation_plan_aspect",
 )
-load(":rust_apis.bzl", "RULES_RS_API", "RULES_RUST_API")
 
 # Values accepted by the `fail_on` attribute. The first six match
 # cargo-mutants' `SummaryOutcome` variants; `not_run` is ours, since a mutant
@@ -344,9 +348,51 @@ def _emit_plan(ctx, model):
     ctx.actions.write(plan_file, json.encode_indent(plan, indent = "  "))
     return plan_file, rebuild_order
 
-def _rust_mutation_test_impl(ctx, api):
-    """Implementation of the rust_mutation_test rule."""
+def _check_crate_is_visible_to_this_entry_point(ctx, crate_plan, api):
+    """Reject a crate whose `CrateInfo` this adapter cannot see.
+
+    Provider identity includes the repository that defines it, so a crate built
+    by the *other* ruleset provides a `CrateInfo` this one does not recognise --
+    the aspect sees no crate at all and leaves `node` unset. That is what
+    loading the wrong entry point looks like, and it is the whole of the
+    difference between the two, so the message says which to load instead.
+
+    `mutation_compile.bzl`'s "does not provide CrateInfo" is the backstop for
+    everything else that reaches it; this fires first and says something useful.
+    """
+    if crate_plan.node != None:
+        return
+    fail(
+        ("{crate} (a `{kind}`) provides no CrateInfo this entry point can see.\n" +
+         "\n" +
+         "{this} builds the {ruleset} flavour of `rust_mutation_test`, and " +
+         "Starlark provider identity includes the repository that defines it, " +
+         "so a crate built by {other_ruleset}'s rules is invisible to it.\n" +
+         "\n" +
+         "If {crate} is a {other_ruleset} target, load `rust_mutation_test` " +
+         "from {other} instead. If it is not a Rust crate at all, point " +
+         "`crate` at one.").format(
+            crate = ctx.attr.crate.label,
+            kind = crate_plan.kind,
+            this = api.entry_point,
+            ruleset = api.name,
+            other_ruleset = api.other_ruleset,
+            other = api.other_entry_point,
+        ),
+    )
+
+def rust_mutation_test_impl(ctx, api):
+    """Implementation of the `rust_mutation_test` rule, for either ruleset.
+
+    Args:
+        ctx (ctx): The rule context.
+        api (struct): The rules_rust API adapter this variant is built around.
+
+    Returns:
+        list: The rule's providers.
+    """
     crate_plan = ctx.attr.crate[MutationCompilePlanInfo]
+    _check_crate_is_visible_to_this_entry_point(ctx, crate_plan, api)
     model = compile_model(
         ctx = ctx,
         api = api,
@@ -501,13 +547,22 @@ def _rust_mutation_test_impl(ctx, api):
         }),
     ]
 
-def _rules_rust_mutation_test_impl(ctx):
-    return _rust_mutation_test_impl(ctx, RULES_RUST_API)
+def make_rust_mutation_test_rule(implementation, api, plan_aspect):
+    """Build the `rust_mutation_test` rule for one ruleset.
 
-def _rules_rs_mutation_test_impl(ctx):
-    return _rust_mutation_test_impl(ctx, RULES_RS_API)
+    Called from the per-ruleset leaf files rather than here, so that loading one
+    ruleset's entry point never loads the other's adapter.
 
-def _rust_mutation_test_rule(implementation, api, plan_aspect):
+    Args:
+        implementation (callable): A one-line wrapper the leaf defines around
+            `rust_mutation_test_impl`, binding `api`. Bazel requires the rule
+            implementation to be a top-level function.
+        api (struct): The rules_rust API adapter this variant is built around.
+        plan_aspect (Aspect): The matching plan aspect.
+
+    Returns:
+        rule: The mutation test rule.
+    """
     return rule(
         implementation = implementation,
         doc = """\
@@ -836,18 +891,6 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
         ],
     )
 
-_rust_mutation_test = _rust_mutation_test_rule(
-    _rules_rust_mutation_test_impl,
-    RULES_RUST_API,
-    mutation_plan_aspect,
-)
-
-_rules_rs_mutation_test = _rust_mutation_test_rule(
-    _rules_rs_mutation_test_impl,
-    RULES_RS_API,
-    rules_rs_mutation_plan_aspect,
-)
-
 _UPDATE_SCRIPT = """#!/usr/bin/env bash
 # Rewrite {source} from a fresh mutation run.
 #
@@ -916,16 +959,11 @@ _expected_survivors_update = rule(
     executable = True,
 )
 
-# The rule behind the `rust_mutation_test` macro, under a name stardoc can pick
-# up: a macro's `**kwargs` is opaque to it, so without this the generated
-# attribute reference would be empty. Consumers load the macro from
-# `//:defs.bzl`; nothing should depend on this name.
-rust_mutation_test_attributes = _rust_mutation_test
-
-def rust_mutation_test(name, expected_survivors = None, ruleset = "rules_rust", **kwargs):
+def rust_mutation_test_macro(rule, name, crate, expected_survivors = None, **kwargs):
     """Mutation testing for a Rust library crate.
 
     See the `rust_mutation_test` rule documentation for the full attribute list.
+    Each ruleset's entry point wraps this with its own rule bound.
 
     This is a macro only so that `expected_survivors` can bring its own
     `<name>.update` target along; without one, a checked-in baseline is a file
@@ -933,21 +971,15 @@ def rust_mutation_test(name, expected_survivors = None, ruleset = "rules_rust", 
     rot.
 
     Args:
+        rule (rule): The `rust_mutation_test` rule for this ruleset.
         name (str): The target name.
+        crate (Label): The crate to mutation-test. Named explicitly rather than
+            left in `**kwargs` because the macro has to resolve it against the
+            calling package to fill `mutated_crate`.
         expected_survivors (Label): Optional checked-in list of mutants known to
             survive. Generates a `<name>.update` target that rewrites it.
-        ruleset (str): Rust rules implementation that owns `crate`. Use
-            `"rules_rs"` for targets loaded from `@rules_rs`; the default is
-            `"rules_rust"`.
         **kwargs: Passed through to the `rust_mutation_test` rule.
     """
-    rules = {
-        "rules_rs": _rules_rs_mutation_test,
-        "rules_rust": _rust_mutation_test,
-    }
-    if ruleset not in rules:
-        fail("ruleset must be one of {}, got {}".format(sorted(rules.keys()), ruleset))
-
     caller_tags = list(kwargs.pop("tags", None) or [])
 
     # Bazel's local scheduler budgets one core per test action. A target with
@@ -963,8 +995,9 @@ def rust_mutation_test(name, expected_survivors = None, ruleset = "rules_rust", 
     if type(jobs) == "int" and jobs > 1:
         test_tags = caller_tags + ["cpu:{}".format(jobs)]
 
-    rules[ruleset](
+    rule(
         name = name,
+        crate = crate,
         expected_survivors = expected_survivors,
         tags = test_tags,
         **kwargs

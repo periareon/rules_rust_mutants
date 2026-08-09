@@ -48,10 +48,12 @@ rust_mutation_test(
 )
 ```
 
-For a crate built through `@rules_rs`, set `ruleset = "rules_rs"` so the
-mutation rule uses the same provider and toolchain identity:
+For a crate built through `@rules_rs`, load `rust_mutation_test` from
+`//rs:defs.bzl` instead, so the rule uses the same provider and toolchain
+identity the crate was built with:
 
 ```python
+load("@rules_rust_mutants//rs:defs.bzl", "rust_mutation_test")
 load("@rules_rs//rs:rust_library.bzl", "rust_library")
 
 rust_library(
@@ -62,9 +64,16 @@ rust_library(
 rust_mutation_test(
     name = "my_lib_mutation_test",
     crate = ":my_lib",
-    ruleset = "rules_rs",
 )
 ```
+
+The two entry points define the same rule against different Rust rule sets, and
+which one a crate needs is not a choice: Starlark provider identity includes the
+repository that defines it, so a crate built by one ruleset is invisible to the
+other. Loading the wrong one fails at analysis with a message naming the right
+one. Loading `//rs:defs.bzl` is also the only thing that fetches rules_rs's
+patched `rules_rust` repository, which is why this is a load path rather than an
+attribute.
 
 Run with:
 ```
@@ -91,7 +100,7 @@ build. The score is reported over viable mutants only, with the denominator
 printed.
 
 `fail_on` selects which of these fail the Bazel target; it defaults to
-`["missed", "timeout"]`. Every run also prints `MUTANTS_EXIT_CODE`, the exit
+`["missed", "timeout", "not_run"]`. Every run also prints `MUTANTS_EXIT_CODE`, the exit
 code cargo-mutants itself would have returned, since Bazel can only report
 pass/fail.
 
@@ -150,7 +159,7 @@ rust_mutation_test(
 # symbol a `.bzl` file merely loaded, so `load("//:defs.bzl", "rust_mutation_test")`
 # would not resolve without the assignment below.
 load(
-    "//private:mutation_test.bzl",
+    "//private:mutation_test_rules_rust.bzl",
     _rust_mutation_test = "rust_mutation_test",
 )
 

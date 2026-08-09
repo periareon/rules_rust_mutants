@@ -14,10 +14,14 @@ stardoc(
 # The attribute reference. `rust_mutation_test` is exported as a macro, and
 # stardoc cannot see through `**kwargs`, so the underlying rule is documented
 # directly.
+#
+# Generated from the `@rules_rust` leaf. The `@rules_rs` one has the identical
+# attribute set -- both come from one factory -- and documenting it as well
+# would only produce a second copy under a different heading.
 stardoc(
     name = "attributes",
     out = "src/attributes.md",
-    input = "//private:mutation_test.bzl",
+    input = "//private:mutation_test_rules_rust.bzl",
     table_of_contents_template = "@stardoc//stardoc:templates/markdown_tables/table_of_contents.vm",
     tags = ["manual"],
     deps = ["//private:bzl_lib"],

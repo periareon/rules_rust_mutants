@@ -42,10 +42,24 @@ the output for `SURVIVED` needs updating.
 
 ### Added
 
-- **`rules_rs` compatibility.** `rust_mutation_test(ruleset = "rules_rs")`
-  now reads `CrateInfo`, reconstructs rustc arguments and resolves the Rust
-  toolchain from the patched `rules_rust` repository used by `rules_rs`.
-  Existing `rules_rust` targets remain the default.
+- **`rules_rs` compatibility.** `rust_mutation_test` loaded from
+  `@rules_rust_mutants//rs:defs.bzl` reads `CrateInfo`, reconstructs rustc
+  arguments and resolves the Rust toolchain from the patched `rules_rust`
+  repository used by `rules_rs`. `@rules_rust_mutants//:defs.bzl` is unchanged
+  and still the stock-`rules_rust` flavour.
+
+  Which entry point a crate needs is not a choice: Bazel provider and toolchain
+  identities include the repository that defines them, so a crate built by one
+  ruleset is invisible to the other. Loading the wrong one now fails at
+  analysis with a message naming the right one, instead of the generic "does
+  not provide CrateInfo".
+
+  A load path rather than an attribute because loading `//rs:defs.bzl` is what
+  fetches rules_rs's patched `rules_rust` repository. A consumer on stock
+  `rules_rust` never loads it and never pays for the fetch. (The briefly
+  unreleased `ruleset` attribute, which selected between the two at analysis
+  time, made every consumer pay: both adapters were loaded eagerly. It is
+  removed.)
 
 - **`test_targets`** runs arbitrary Bazel test targets against each mutant,
   instead of the synthesized test binary built from the crate's own inline
@@ -250,6 +264,10 @@ three now fail, and say which one it was.
   however few of its siblings ran. `.update` refuses a narrowed run outright.
 
 ### Changed — smaller behaviour changes
+
+- **The `ruleset` attribute is gone**, replaced by per-ruleset entry points.
+  It was never released. Replace `ruleset = "rules_rs"` with loading
+  `rust_mutation_test` from `@rules_rust_mutants//rs:defs.bzl`.
 
 - **Shard numbers in the output are 1-based.** `Shard 1 of 4` rather than
   `Shard 0 of 4`, matching how Bazel itself talks about shards. Selection is

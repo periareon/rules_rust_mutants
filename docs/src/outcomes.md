@@ -35,8 +35,9 @@ noise — add `"unviable"` to `fail_on`.
 
 ## Which outcomes fail the build
 
-`fail_on` defaults to `["missed", "timeout"]`. Accepted values are `missed`,
-`timeout`, `unviable`, `failure`, `caught` and `success`.
+`fail_on` defaults to `["missed", "timeout", "not_run"]`. Accepted values are
+`missed`, `timeout`, `unviable`, `failure`, `caught` and `success`, plus
+`not_run` for mutants the Bazel deadline never got to.
 
 Every run also prints the exit code cargo-mutants itself would have returned,
 because Bazel can only report pass or fail:

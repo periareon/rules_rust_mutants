@@ -34,11 +34,22 @@ filegroup(
         urls = ["https://codeload.github.com/sourcefrog/cargo-mutants/tar.gz/8ab1dc786a1f61a4e370416cc6c68b81a704e917"],
     )
 
-    # The rule implementations load both API adapters eagerly. WORKSPACE has
-    # no module extension through which to import rules_rs's patched
-    # rules_rust repository, so provide the exact archive used by the pinned
-    # rules_rs release. Bzlmod imports the extension-generated repository
-    # instead; `_rust_ext_impl` disables this copy below.
+    # Only `//rs:defs.bzl` loads the rules_rs adapter, so this archive is
+    # fetched only by a consumer that loads it. WORKSPACE has no module
+    # extension through which to import rules_rs's patched rules_rust
+    # repository, so provide the exact archive instead. Bzlmod imports the
+    # extension-generated repository; `_rust_ext_impl` disables this copy.
+    #
+    # This pin must equal the one the pinned rules_rs release's own
+    # `rules_rust` extension resolves to. It is not a version floor: the
+    # repository defines the provider and toolchain identities a rules_rs crate
+    # is built with, so a different copy of the same sources is a *different*
+    # ruleset as far as Starlark is concerned, and every `CrateInfo` lookup in
+    # `//private:rust_api_rules_rs.bzl` would miss. Bump the two together.
+    #
+    # In practice the rules_rs flavour wants bzlmod: under WORKSPACE this pin
+    # has to be kept correct by hand, with an analysis error naming a missing
+    # `CrateInfo` as the only signal that it drifted.
     if _include_rules_rs:
         http_archive(
             name = "rules_rs_rules_rust",
