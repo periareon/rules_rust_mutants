@@ -2,7 +2,10 @@
 # The runner writes cargo-mutants' `mutants.out` into the Bazel test outputs.
 #
 # Bazel zips $TEST_UNDECLARED_OUTPUTS_DIR into test.outputs/outputs.zip, so no
-# attribute is needed to opt in and the artifacts survive on CI.
+# attribute is needed to opt in and the artifacts survive on CI. What it leaves
+# there is one `mutants.out.zip`, and nothing else: Bazel runs `file(1)` over
+# every undeclared output, and two files per mutant made that the loudest thing
+# in a CI log.
 
 set -euo pipefail
 
@@ -11,7 +14,14 @@ set -euo pipefail
 # as untested.
 unset TEST_SHARD_INDEX TEST_TOTAL_SHARDS TEST_SHARD_STATUS_FILE
 
+# Bazel's own zip tool, so that reading the archive back does not depend on an
+# `unzip` being installed on whatever machine this runs on.
+zipper_arg="$1"
+
 cd "${TEST_SRCDIR}/${TEST_WORKSPACE}"
+# `zipper x` writes relative to its own working directory, so it is run from
+# the destination and needs an absolute path of its own.
+zipper="$(pwd)/${zipper_arg}"
 
 outputs_dir="$(mktemp -d "${TEST_TMPDIR}/undeclared_outputs.XXXXXX")"
 
@@ -27,10 +37,34 @@ if [[ "${status}" -ne 0 ]]; then
   exit 1
 fi
 
-out="${outputs_dir}/mutants.out"
-if [[ ! -d "${out}" ]]; then
-  echo "Expected ${out} to be created."
+archive="${outputs_dir}/mutants.out.zip"
+if [[ ! -f "${archive}" ]]; then
+  echo "Expected ${archive} to be created."
   ls -R "${outputs_dir}" || true
+  exit 1
+fi
+
+# The whole point of the archive: Bazel probes every undeclared output with
+# `file(1)`, so there must be exactly one of them.
+collected="$(find "${outputs_dir}" -mindepth 1 | wc -l)"
+if [[ "${collected}" -ne 1 ]]; then
+  echo "Expected exactly one undeclared output, found ${collected}."
+  find "${outputs_dir}" -mindepth 1
+  exit 1
+fi
+
+extracted="${TEST_TMPDIR}/extracted"
+rm -rf "${extracted}"
+mkdir -p "${extracted}"
+if ! (cd "${extracted}" && "${zipper}" x "${archive}"); then
+  echo "Expected ${archive} to be a readable zip."
+  exit 1
+fi
+
+out="${extracted}/mutants.out"
+if [[ ! -d "${out}" ]]; then
+  echo "Expected the archive to unzip to a mutants.out directory."
+  ls -R "${extracted}" || true
   exit 1
 fi
 

@@ -15,7 +15,14 @@ set -euo pipefail
 
 unset TEST_SHARD_INDEX TEST_TOTAL_SHARDS TEST_SHARD_STATUS_FILE
 
+# Bazel's own zip tool, so that reading the archive back does not depend on an
+# `unzip` being installed on whatever machine this runs on.
+zipper_arg="$1"
+
 cd "${TEST_SRCDIR}/${TEST_WORKSPACE}"
+# `zipper x` writes relative to its own working directory, so it is run from
+# the destination and needs an absolute path of its own.
+zipper="$(pwd)/${zipper_arg}"
 
 set +e
 output="$(./test/service_test_mutation_test 2>&1)"
@@ -44,7 +51,16 @@ fi
 # svcinit really ran the whole lifecycle. Its output goes to the per-scenario
 # logs rather than the runner's stdout, which only reproduces them for
 # failures, so this reads the artifacts.
-logs="${TEST_UNDECLARED_OUTPUTS_DIR}/mutants.out/log"
+extracted="${TEST_TMPDIR}/extracted"
+rm -rf "${extracted}"
+mkdir -p "${extracted}"
+if ! (cd "${extracted}" && "${zipper}" x "${TEST_UNDECLARED_OUTPUTS_DIR}/mutants.out.zip"); then
+  echo "Expected the run to leave a readable mutants.out.zip."
+  ls -R "${TEST_UNDECLARED_OUTPUTS_DIR}" || true
+  exit 1
+fi
+
+logs="${extracted}/mutants.out/log"
 if ! grep -rq "healthy!" "${logs}"; then
   echo "Expected svcinit to have started and health-checked the fixture service."
   ls -R "${logs}" || true

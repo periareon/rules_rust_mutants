@@ -7,7 +7,14 @@ set -euo pipefail
 # as untested.
 unset TEST_SHARD_INDEX TEST_TOTAL_SHARDS TEST_SHARD_STATUS_FILE
 
+# Bazel's own zip tool, so that reading the archive back does not depend on an
+# `unzip` being installed on whatever machine this runs on.
+zipper_arg="$1"
+
 cd "${TEST_SRCDIR}/${TEST_WORKSPACE}"
+# `zipper x` writes relative to its own working directory, so it is run from
+# the destination and needs an absolute path of its own.
+zipper="$(pwd)/${zipper_arg}"
 
 outputs_dir="$(mktemp -d "${TEST_TMPDIR}/undeclared_outputs.XXXXXX")"
 
@@ -39,9 +46,19 @@ fi
 
 # It still writes the artifacts, empty, so that a consumer merging mutants.out
 # across shards does not have to special-case the shard that matched nothing.
-if [[ ! -s "${outputs_dir}/mutants.out/outcomes.json" ]]; then
-  echo "Expected an outcomes.json even with zero mutants."
+extracted="${TEST_TMPDIR}/extracted"
+rm -rf "${extracted}"
+mkdir -p "${extracted}"
+if ! (cd "${extracted}" && "${zipper}" x "${outputs_dir}/mutants.out.zip"); then
+  echo "Expected a mutants.out.zip even with zero mutants."
   ls -R "${outputs_dir}" || true
+  echo "${output}"
+  exit 1
+fi
+
+if [[ ! -s "${extracted}/mutants.out/outcomes.json" ]]; then
+  echo "Expected an outcomes.json even with zero mutants."
+  ls -R "${extracted}" || true
   echo "${output}"
   exit 1
 fi

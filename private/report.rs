@@ -5,6 +5,13 @@
 //! into `test.outputs/outputs.zip` for the target — so no attribute is needed
 //! to opt in, and the artifacts survive on CI.
 //!
+//! The tree itself is built in scratch space and handed to Bazel as one
+//! `mutants.out.zip` at the end of the run. Bazel runs `file(1)` over every
+//! undeclared output to build its manifest, and a campaign leaves two files per
+//! mutant, so a remote executor without `file` in its image logged hundreds of
+//! `file: command not found` lines per shard. One archive is one line, and one
+//! thing to download. See [`crate::ziparchive`].
+//!
 //! We ship upstream's `outcomes.json`, `mutants.json`, the four `.txt` lists,
 //! `log/` and `diff/`, plus two extensions: `not_run.txt` (mutants skipped
 //! because the Bazel test deadline was approaching) and `annotations.txt`.
@@ -30,15 +37,19 @@ use serde_json::{json, Value};
 
 use crate::outcome::{ExitCode, LabOutcome, Mutant, ScenarioOutcome, SummaryOutcome};
 
+/// The archive Bazel collects, and the directory it unzips to.
+pub const ARCHIVE_NAME: &str = "mutants.out.zip";
+const TREE_NAME: &str = "mutants.out";
+
 pub struct Output {
-    /// The `mutants.out` directory.
+    /// The `mutants.out` directory, live on disk while the campaign runs.
     pub root: PathBuf,
     log_dir: PathBuf,
     diff_dir: PathBuf,
     start_time: SystemTime,
-    /// True when this is under `$TEST_UNDECLARED_OUTPUTS_DIR` and will
-    /// therefore be collected by Bazel.
-    pub collected_by_bazel: bool,
+    /// `$TEST_UNDECLARED_OUTPUTS_DIR`, when there is one: where
+    /// [`ARCHIVE_NAME`] goes for Bazel to collect.
+    undeclared_outputs: Option<PathBuf>,
 }
 
 /// A `SystemTime` as RFC 3339 in UTC, e.g. `2026-08-09T12:34:56.789Z`.
@@ -117,14 +128,15 @@ fn slugify(name: &str) -> String {
 }
 
 impl Output {
-    /// Create the output directory under `$TEST_UNDECLARED_OUTPUTS_DIR`,
-    /// falling back to `fallback_base` so per-scenario logs exist even when
-    /// run outside `bazel test`.
-    pub fn for_bazel_test(fallback_base: &Path) -> Result<Output, String> {
-        match std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR") {
-            Some(dir) => Output::create(&PathBuf::from(dir), true),
-            None => Output::create(fallback_base, false),
-        }
+    /// Build the tree under `scratch_base`, to be archived into
+    /// `$TEST_UNDECLARED_OUTPUTS_DIR` when there is one.
+    ///
+    /// Outside `bazel test` there is no undeclared-outputs directory, and the
+    /// tree in scratch space is the whole artifact — which is what a person
+    /// running the binary by hand wants anyway.
+    pub fn for_bazel_test(scratch_base: &Path) -> Result<Output, String> {
+        let undeclared = std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR").map(PathBuf::from);
+        Output::create(scratch_base, undeclared)
     }
 
     /// Create the output directory under an explicit base.
@@ -132,8 +144,8 @@ impl Output {
     /// The environment is read by [`Output::for_bazel_test`] rather than here,
     /// so that tests get a directory of their own instead of all racing on the
     /// one Bazel handed the enclosing test.
-    pub fn create(base: &Path, collected_by_bazel: bool) -> Result<Output, String> {
-        let root = base.join("mutants.out");
+    pub fn create(base: &Path, undeclared_outputs: Option<PathBuf>) -> Result<Output, String> {
+        let root = base.join(TREE_NAME);
         let log_dir = root.join("log");
         let diff_dir = root.join("diff");
         for dir in [&root, &log_dir, &diff_dir] {
@@ -145,8 +157,13 @@ impl Output {
             log_dir,
             diff_dir,
             start_time: SystemTime::now(),
-            collected_by_bazel,
+            undeclared_outputs,
         })
+    }
+
+    /// Whether the artifacts end up in `test.outputs/outputs.zip`.
+    pub fn collected_by_bazel(&self) -> bool {
+        self.undeclared_outputs.is_some()
     }
 
     /// Path of the log file for one scenario. `index` keeps names unique even
@@ -209,8 +226,25 @@ impl Output {
 
         self.write("annotations.txt", &annotations(lab))?;
         self.write_diffs(lab)?;
+        self.archive()?;
 
         Ok(())
+    }
+
+    /// Hand the finished tree to Bazel as a single archive.
+    ///
+    /// Nothing is written until here, which is the one cost of this shape: a
+    /// runner that Bazel SIGKILLs leaves no artifacts at all, where before it
+    /// left whatever had been written so far. The runner stops starting
+    /// scenarios `DEADLINE_MARGIN` before Bazel's deadline for exactly this
+    /// reason, so the window is the time it takes to write the report.
+    fn archive(&self) -> Result<(), String> {
+        let Some(dir) = &self.undeclared_outputs else {
+            return Ok(());
+        };
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("Failed to create {}: {}", dir.display(), e))?;
+        crate::ziparchive::write_dir(&self.root, TREE_NAME, &dir.join(ARCHIVE_NAME))
     }
 }
 
@@ -449,7 +483,7 @@ mod tests {
     #[test]
     fn writes_the_upstream_artifact_set() {
         let base = temp_dir("artifacts");
-        let output = Output::create(&base, false).expect("output dir");
+        let output = Output::create(&base, None).expect("output dir");
         let lab = sample_lab();
         output
             .finish(&lab, &[mutant("not run one")], ExitCode::FoundProblems)
@@ -481,7 +515,7 @@ mod tests {
     #[test]
     fn txt_lists_partition_the_mutants_by_outcome() {
         let base = temp_dir("lists");
-        let output = Output::create(&base, false).expect("output dir");
+        let output = Output::create(&base, None).expect("output dir");
         output
             .finish(
                 &sample_lab(),
@@ -517,7 +551,7 @@ mod tests {
     #[test]
     fn outcomes_json_records_the_upstream_exit_code() {
         let base = temp_dir("json");
-        let output = Output::create(&base, false).expect("output dir");
+        let output = Output::create(&base, None).expect("output dir");
         output
             .finish(&sample_lab(), &[], ExitCode::FoundProblems)
             .expect("artifacts should be written");
@@ -549,7 +583,7 @@ mod tests {
     #[test]
     fn diffs_are_written_per_mutant() {
         let base = temp_dir("diffs");
-        let output = Output::create(&base, false).expect("output dir");
+        let output = Output::create(&base, None).expect("output dir");
         output
             .finish(&sample_lab(), &[], ExitCode::FoundProblems)
             .expect("artifacts should be written");
@@ -566,7 +600,7 @@ mod tests {
     #[test]
     fn scenario_logs_are_uniquely_named_for_identical_mutant_names() {
         let base = temp_dir("logs");
-        let output = Output::create(&base, false).expect("output dir");
+        let output = Output::create(&base, None).expect("output dir");
         let a = output.scenario_log(0, "test/lib.rs:1:1: same");
         let b = output.scenario_log(1, "test/lib.rs:1:1: same");
         assert_ne!(a, b);

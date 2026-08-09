@@ -27,6 +27,7 @@ RUNNER_SRCS = [
     "runner.rs",
     "select.rs",
     "stage.rs",
+    "ziparchive.rs",
 ]
 
 RUNNER_DEPS = [

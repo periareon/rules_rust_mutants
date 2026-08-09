@@ -37,6 +37,31 @@ Caught 3 of 3 viable mutants (100%); 1 unviable excluded
 `SURVIVED` is now spelled `MISSED`, matching cargo-mutants. Anything grepping
 the output for `SURVIVED` needs updating.
 
+### Changed — `mutants.out` is now `mutants.out.zip`
+
+A run leaves exactly one file in `$TEST_UNDECLARED_OUTPUTS_DIR`:
+`mutants.out.zip`, which unzips to the `mutants.out` tree that used to be
+written there directly. Inside Bazel's own `test.outputs/outputs.zip` there is
+now one more archive to open.
+
+**This changes the layout of `test.outputs/outputs.zip`.** Anything that reads
+`test.outputs/mutants.out/...` after unzipping needs one more unzip step.
+`--merge-reports` needs no change: it accepts a `mutants.out.zip`, an unzipped
+`mutants.out`, or a directory holding either, and reads the archive without
+extracting it.
+
+Why: Bazel probes every undeclared output with `file(1)` to build its manifest,
+and a campaign writes two files per mutant. On a remote executor whose image has
+no `file` binary — BuildBuddy's default among them — that meant hundreds of
+`test-setup.sh: line 331: file: command not found` lines per shard, drowning the
+report they were about.
+
+The cost, stated plainly: the archive is written when the campaign ends, so a
+run that Bazel SIGKILLs on timeout now leaves no artifacts at all, where before
+it left whatever had been written so far. The runner already stops starting
+scenarios 15 seconds before the Bazel deadline so it can report, which is what
+keeps that window small.
+
 ### Changed — a quieter default report
 
 `console_report = "missed"`, the default, no longer prints the flat

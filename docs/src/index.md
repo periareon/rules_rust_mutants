@@ -144,12 +144,14 @@ default `fail_on`. A target that cannot finish is not a target that passed.
 
 ### Reading a sharded campaign's results
 
-Each shard writes its own `mutants.out` into its own
+Each shard writes its own `mutants.out.zip` into its own
 `test.outputs/outputs.zip`, which is what makes shards cache independently and
-also what makes twelve of them tedious to read. The runner merges them:
+also what makes twelve of them tedious to read. The runner merges them, reading
+each shard's inner archive directly:
 
 ```bash
-# One directory per shard, unzipped anywhere.
+# One directory per shard, unzipped anywhere. The inner mutants.out.zip stays
+# zipped: --merge-reports reads it as it is.
 for shard in bazel-testlogs/pkg/my_lib_mutation_test/shard_*_of_8; do
   unzip -oq "${shard}/test.outputs/outputs.zip" -d "${shard}/test.outputs"
 done
@@ -247,8 +249,17 @@ The older `allow_survivors = True` is the deprecated spelling of "remove
 
 ## Artifacts
 
-Every run writes `mutants.out` to `$TEST_UNDECLARED_OUTPUTS_DIR`, which Bazel
-collects into `test.outputs/outputs.zip`. No attribute is needed.
+Every run writes one `mutants.out.zip` to `$TEST_UNDECLARED_OUTPUTS_DIR`, which
+Bazel collects into `test.outputs/outputs.zip`. No attribute is needed. Unzip it
+and the tree below is what you get, under `mutants.out/`.
+
+One archive rather than the loose tree because Bazel runs `file(1)` over every
+undeclared output, and a campaign leaves two files per mutant: on a remote
+executor whose image has no `file`, that was hundreds of
+`file: command not found` lines per shard. The cost is that a run Bazel
+SIGKILLs leaves no artifacts at all, where the loose tree left whatever had
+been written so far. The runner stops starting scenarios 15 seconds before the
+Bazel deadline for exactly this reason.
 
 | File | Contents |
 | ---- | -------- |

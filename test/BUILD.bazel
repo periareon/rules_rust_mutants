@@ -958,9 +958,11 @@ sh_test(
     name = "wrapped_test_target_support_test",
     size = "medium",
     srcs = ["wrapped_test_target_support_test.sh"],
+    args = ["$(rootpath @bazel_tools//tools/zip:zipper)"],
     data = [
         ":service_fixture_test",
         ":service_test_mutation_test",
+        "@bazel_tools//tools/zip:zipper",
     ],
 )
 
@@ -1030,7 +1032,11 @@ sh_test(
     name = "mutants_out_artifacts_test",
     size = "medium",
     srcs = ["mutants_out_artifacts_test.sh"],
-    data = [":survivor_allow_survivors_example_mutation_test"],
+    args = ["$(rootpath @bazel_tools//tools/zip:zipper)"],
+    data = [
+        ":survivor_allow_survivors_example_mutation_test",
+        "@bazel_tools//tools/zip:zipper",
+    ],
 )
 
 sh_test(
@@ -1174,7 +1180,11 @@ sh_test(
     name = "mutants_config_forwarding_test",
     size = "small",
     srcs = ["mutants_config_forwarding_test.sh"],
-    data = [":mutants_config_example_mutation_test"],
+    args = ["$(rootpath @bazel_tools//tools/zip:zipper)"],
+    data = [
+        ":mutants_config_example_mutation_test",
+        "@bazel_tools//tools/zip:zipper",
+    ],
 )
 
 # A checked-in baseline of known survivors. The list is the gate: a survivor

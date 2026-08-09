@@ -14,6 +14,7 @@ mod process;
 mod report;
 mod select;
 mod stage;
+mod ziparchive;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
@@ -1478,7 +1479,7 @@ fn read_log_tail(path: &Path, offset: u64) -> String {
     }
     let text = String::from_utf8_lossy(&buffer[skipped..]).into_owned();
     format!(
-        "[{} earlier bytes omitted; the full log is in mutants.out/log/]\n{}",
+        "[{} earlier bytes omitted; the full log is in mutants.out.zip]\n{}",
         available as usize - (buffer.len() - skipped),
         text
     )
@@ -2473,7 +2474,7 @@ impl ConsoleReport {
 }
 
 /// Where to look for what a mode left out.
-const ARTIFACT_POINTER: &str = "Full diffs are in mutants.out/diff/ (test.outputs/outputs.zip).";
+const ARTIFACT_POINTER: &str = "Full diffs are in mutants.out.zip (test.outputs/outputs.zip).";
 
 fn print_report(lab: &LabOutcome, mode: ConsoleReport) {
     println!("Generated {} mutants", lab.total_mutants);
@@ -3190,9 +3191,12 @@ fn run() -> i32 {
     if let Err(e) = output.finish(&lab, &not_run, lab.exit_code()) {
         // Failing to write artifacts must not change the mutation verdict.
         eprintln!("WARNING: failed to write mutants.out artifacts: {}", e);
-    } else if output.collected_by_bazel {
+    } else if output.collected_by_bazel() {
         println!();
-        println!("Wrote mutants.out to the test outputs (test.outputs/outputs.zip).");
+        println!(
+            "Wrote {} to the test outputs (test.outputs/outputs.zip).",
+            report::ARCHIVE_NAME
+        );
     }
 
     let survivors = surviving_mutant_names(&lab);

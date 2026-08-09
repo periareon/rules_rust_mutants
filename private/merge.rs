@@ -7,7 +7,10 @@
 //! survived. Reassembling twelve of those by hand is what this exists to avoid.
 //!
 //! It reads only what a shard writes, so it needs no access to the build:
-//! unzip the shards' outputs anywhere and point it at them.
+//! unzip the shards' outputs anywhere and point it at them. A shard is either a
+//! `mutants.out.zip` (what a run leaves in `test.outputs/outputs.zip`) or the
+//! `mutants.out` directory that comes out of one, so the inner archive does not
+//! have to be unzipped by hand.
 //!
 //! What it does *not* merge: `log/` and `diff/`, which are per-scenario files
 //! whose names collide across shards and which are large. `summary.md` says
@@ -18,6 +21,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
+
+use crate::report;
+use crate::ziparchive::Archive;
 
 /// The per-category name lists a shard writes, in report order.
 ///
@@ -111,41 +117,83 @@ pub fn main(args: &[String]) -> i32 {
 const USAGE: &str = "\
 Usage: mutation_runner --merge-reports DIR... [--out DIR]
 
-Each DIR is a shard's `mutants.out`, or the directory holding one -- so an
-unzipped `test.outputs/` works as-is.
+Each DIR is a shard's `mutants.out.zip`, its unzipped `mutants.out`, or a
+directory holding either -- so an unzipped `test.outputs/` works as-is.
 
 Writes `outcomes.json`, the per-category name lists and `summary.md` into
 `--out` (default `merged-mutants-out`).";
 
-/// Resolve a shard argument to its `mutants.out`.
-fn shard_root(dir: &Path) -> Result<PathBuf, String> {
+/// One shard's report, wherever it is: an unzipped tree or an archive.
+///
+/// Only the top-level files are ever asked for. `log/` and `diff/` are not
+/// merged, so a zipped shard never has to be extracted.
+enum Source {
+    Tree(PathBuf),
+    Archive(Archive),
+}
+
+impl Source {
+    /// The named top-level file, or `None` when the shard does not have it.
+    fn read(&mut self, name: &str) -> Result<Option<String>, String> {
+        match self {
+            Source::Tree(root) => match fs::read_to_string(root.join(name)) {
+                Ok(content) => Ok(Some(content)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(format!(
+                    "Failed to read {}: {}",
+                    root.join(name).display(),
+                    e
+                )),
+            },
+            Source::Archive(archive) => archive.read_to_string(&format!("mutants.out/{}", name)),
+        }
+    }
+}
+
+/// Resolve a shard argument to something the top-level files can be read from.
+///
+/// Four shapes are accepted, because all four are things a person ends up
+/// holding: the archive itself, a directory Bazel's `outputs.zip` unzipped to
+/// (which has `mutants.out.zip` in it), the `mutants.out` tree, and a directory
+/// holding one.
+fn shard_source(dir: &Path) -> Result<Source, String> {
+    if dir.is_file() {
+        return Archive::open(dir).map(Source::Archive);
+    }
+    let archive = dir.join(report::ARCHIVE_NAME);
+    if archive.is_file() {
+        return Archive::open(&archive).map(Source::Archive);
+    }
     if dir.join("outcomes.json").is_file() {
-        return Ok(dir.to_path_buf());
+        return Ok(Source::Tree(dir.to_path_buf()));
     }
     let nested = dir.join("mutants.out");
     if nested.join("outcomes.json").is_file() {
-        return Ok(nested);
+        return Ok(Source::Tree(nested));
     }
     Err(format!(
-        "{} is neither a mutants.out nor a directory holding one (no outcomes.json in it)",
-        dir.display()
+        "{} is neither a {} nor a mutants.out nor a directory holding one",
+        dir.display(),
+        report::ARCHIVE_NAME
     ))
 }
 
 fn read_shard(dir: &Path) -> Result<Shard, String> {
-    let root = shard_root(dir)?;
-    let outcomes_path = root.join("outcomes.json");
-    let text = fs::read_to_string(&outcomes_path)
-        .map_err(|e| format!("Failed to read {}: {}", outcomes_path.display(), e))?;
+    let mut source = shard_source(dir)?;
+    let text = source.read("outcomes.json")?.ok_or_else(|| {
+        format!(
+            "{} has no outcomes.json, so it is not a shard's report",
+            dir.display()
+        )
+    })?;
     let outcomes: Value = serde_json::from_str(&text)
-        .map_err(|e| format!("Failed to parse {}: {}", outcomes_path.display(), e))?;
+        .map_err(|e| format!("Failed to parse {}'s outcomes.json: {}", dir.display(), e))?;
 
     let mut categories = BTreeMap::new();
     for file in CATEGORY_FILES {
-        let path = root.join(file);
         // A shard that produced nothing in a category may not have the file at
         // all; that is not a reason to refuse to merge the rest.
-        let content = fs::read_to_string(&path).unwrap_or_default();
+        let content = source.read(file)?.unwrap_or_default();
         let names: Vec<String> = content
             .lines()
             .map(str::trim)
@@ -368,7 +416,7 @@ fn summary_markdown(
     out.push_str(
         "Diffs and per-scenario logs are not merged: they are named per scenario \
 and a scenario index is only unique within its shard. Look in that shard's own \
-`mutants.out/diff/` and `mutants.out/log/`.\n",
+`mutants.out.zip`, under `diff/` and `log/`.\n",
     );
     out
 }
@@ -517,6 +565,73 @@ mod tests {
         assert_eq!(outcomes.len(), 2);
         assert_eq!(outcomes[0]["shard"], "shard0");
         assert_eq!(outcomes[1]["shard"], "shard1");
+    }
+
+    /// Write a shard's `mutants.out` tree under `base`, and return its path.
+    fn shard_tree(base: &Path, missed: &str) -> PathBuf {
+        let root = base.join("mutants.out");
+        fs::create_dir_all(root.join("log")).expect("tree");
+        fs::write(
+            root.join("outcomes.json"),
+            serde_json::to_string(&counts(2, 1, 1, 0, 0)).expect("json"),
+        )
+        .expect("outcomes.json");
+        fs::write(root.join("missed.txt"), format!("{}\n", missed)).expect("missed.txt");
+        // Not merged, and not extracted either: proof that a zipped shard is
+        // read without unpacking the bulky half of it.
+        fs::write(root.join("log").join("0000_x.log"), "noise").expect("log");
+        root
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mutants_merge_{}_{}_{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn a_shard_is_read_from_a_tree_or_from_its_archive() {
+        let base = temp_dir("sources");
+        let tree = shard_tree(&base, "lib.rs: replace a");
+        let holder = base.join("outputs");
+        fs::create_dir_all(&holder).expect("holder");
+        let archive = holder.join(report::ARCHIVE_NAME);
+        crate::ziparchive::write_dir(&tree, "mutants.out", &archive).expect("archive");
+
+        // The tree, the directory holding it, the archive, and the directory
+        // holding the archive -- every shape a person ends up pointing at.
+        for shard in [tree.clone(), base.clone(), archive.clone(), holder.clone()] {
+            let read = read_shard(&shard).unwrap_or_else(|e| panic!("{}: {}", shard.display(), e));
+            assert_eq!(
+                read.categories["missed.txt"],
+                vec!["lib.rs: replace a".to_string()],
+                "{}",
+                shard.display()
+            );
+            assert_eq!(read.outcomes["total_mutants"], 2, "{}", shard.display());
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_directory_that_is_not_a_shard_is_named_in_the_error() {
+        let base = temp_dir("not_a_shard");
+        let error = match read_shard(&base) {
+            Err(error) => error,
+            Ok(_) => panic!("an empty directory is not a shard"),
+        };
+        assert!(error.contains(&base.display().to_string()), "{}", error);
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

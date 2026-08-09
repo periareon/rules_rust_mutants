@@ -224,7 +224,7 @@ pub fn captured_output(output: String) -> String {
         start += 1;
     }
     format!(
-        "[{} earlier bytes omitted; the full log is in mutants.out/log/]\n{}",
+        "[{} earlier bytes omitted; the full log is in mutants.out.zip]\n{}",
         start,
         &output[start..]
     )
