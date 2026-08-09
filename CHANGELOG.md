@@ -72,10 +72,10 @@ the output for `SURVIVED` needs updating.
   with `found possibly newer version of crate` — and then runs the targets
   against a runfiles tree with the rebuilt artifacts substituted in.
 
-  `rust_test(crate = ":lib")` is covered too, even though it has no dependency
-  edge on the library: that shape recompiles the library's own sources with
-  `--test` rather than linking its rlib, so the rebuild set keys on shared
-  sources as well as on dependency edges.
+  `rust_test(crate = ":lib")` is covered too, even though it has no *link* edge
+  on the library: that shape recompiles the library's own sources with `--test`
+  rather than linking its rlib, so the rebuild set follows the rule's `crate`
+  attribute as well as its dependencies.
 
   With `test_targets` set, the crate's inline tests are no longer compiled and
   run automatically. List the `rust_test(crate = ...)` target that wraps them to
@@ -140,6 +140,12 @@ the output for `SURVIVED` needs updating.
   would score whichever mutation happened to be on disk. Results are collected
   into per-mutant slots rather than appended as they finish, so the report reads
   in mutant order however the work was scheduled.
+
+- **`console_report`** decides how much of the report reaches stdout:
+  `summary` (counts, score, exit code), `missed` (every verdict and the names
+  of the missed, timed-out and unviable mutants) or `full` (their diffs too,
+  which is what every earlier release printed). `mutants.out` is unchanged in
+  every mode.
 
 - **`env` and `env_inherit`**, modelled on `rust_test`'s attributes of the same
   names. The campaign otherwise runs in a scrubbed environment built from an
@@ -281,6 +287,12 @@ three now fail, and say which one it was.
   however few of its siblings ran. `.update` refuses a narrowed run outright.
 
 ### Changed — smaller behaviour changes
+
+- **Console output no longer includes mutant diffs by default.**
+  `console_report` defaults to `missed`, which names every missed mutant but
+  leaves its diff in `mutants.out/diff/`. A campaign over a few hundred mutants
+  was burying its own summary under tens of thousands of lines of diff. Set
+  `console_report = "full"` for the old output.
 
 - **Analysis is no longer proportional to the whole dependency closure.** The
   plan aspect used to build a full rustc compile model — five actions — for

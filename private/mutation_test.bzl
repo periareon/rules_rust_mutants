@@ -597,6 +597,7 @@ def rust_mutation_test_impl(ctx, api):
         before_each = "--test-arg",
     )
     args_content.add_all(ctx.attr.fail_on, before_each = "--fail-on")
+    args_content.add("--console-report", ctx.attr.console_report)
 
     # The runner builds every subprocess environment from an allowlist, so it
     # has to be told about these separately from `RunEnvironmentInfo` -- which
@@ -770,6 +771,29 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                       "`0` (the default) trusts the first result. Raise it when a wrapped test " +
                       "has flaky startup: a single spurious failure otherwise scores the mutant " +
                       "`CAUGHT`, silently overstating the test suite.",
+            ),
+            "console_report": attr.string(
+                default = "missed",
+                values = [
+                    "summary",
+                    "missed",
+                    "full",
+                ],
+                doc = "How much of the report goes to stdout. Everything is written to " +
+                      "`mutants.out` regardless, which Bazel collects into " +
+                      "`test.outputs/outputs.zip`; this only decides what you see without " +
+                      "unzipping it." +
+                      "\n\n" +
+                      "`missed` (the default) lists every mutant's verdict and names the " +
+                      "missed, timed-out and unviable ones, but leaves their diffs in " +
+                      "`mutants.out/diff/`. A campaign over a few hundred mutants otherwise " +
+                      "buries its own summary under tens of thousands of lines of diff." +
+                      "\n\n" +
+                      "`full` prints the diffs too, which is what this rule used to do. " +
+                      "`summary` prints only the counts, the score and `MUTANTS_EXIT_CODE`." +
+                      "\n\n" +
+                      "Baseline and infrastructure failures print their diagnosis in every " +
+                      "mode: those are not results to be summarized.",
             ),
             "crate": attr.label(
                 mandatory = True,

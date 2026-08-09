@@ -33,6 +33,24 @@ Unviable mutants are still listed, without diffs; their compile errors go to
 generated something that does not compile" as a problem to fix rather than
 noise — add `"unviable"` to `fail_on`.
 
+## How much of this you see
+
+`console_report` decides what reaches stdout; `mutants.out` always has
+everything.
+
+| Value | Prints |
+| ----- | ------ |
+| `summary` | Counts, the score, and `MUTANTS_EXIT_CODE`. |
+| `missed` (default) | Every mutant's verdict, and the missed, timed-out and unviable ones by name. |
+| `full` | The diffs of the missed and timed-out mutants as well. |
+
+The default leaves diffs out because a campaign over a few hundred mutants
+otherwise buries its own summary. They are in `mutants.out/diff/`, which Bazel
+collects into `test.outputs/outputs.zip`.
+
+Baseline and infrastructure failures print their diagnosis in every mode:
+those are not results to be summarized.
+
 ## Which outcomes fail the build
 
 `fail_on` defaults to `["missed", "timeout", "not_run"]`. Accepted values are

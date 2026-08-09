@@ -130,6 +130,11 @@ struct Args {
     /// Names from the rule's `env_inherit`, read from this process's
     /// environment. Unlike `env`, the values genuinely come from outside.
     env_inherit: Vec<String>,
+    /// How much of the report goes to stdout.
+    ///
+    /// `Full` when the flag is absent, which is what every release before the
+    /// `console_report` attribute printed; the rule always passes it.
+    console_report: ConsoleReport,
     confirm_caught_runs: usize,
     jobs: usize,
     test_args: Vec<String>,
@@ -200,6 +205,7 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
     let mut infra_failure_patterns = Vec::new();
     let mut env = Vec::new();
     let mut env_inherit = Vec::new();
+    let mut console_report = ConsoleReport::Full;
     let mut confirm_caught_runs = 0usize;
     let mut jobs = 1usize;
     let mut test_args = Vec::new();
@@ -372,6 +378,19 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
             "--env-inherit" => {
                 env_inherit.push(next_arg_value(raw, &mut i, "--env-inherit"));
             }
+            "--console-report" => {
+                let value = next_arg_value(raw, &mut i, "--console-report");
+                console_report = match ConsoleReport::parse(&value) {
+                    Some(mode) => mode,
+                    None => {
+                        eprintln!(
+                            "--console-report must be one of summary, missed, full; got '{}'",
+                            value
+                        );
+                        std::process::exit(ExitCode::Usage as i32);
+                    }
+                };
+            }
             "--confirm-caught-runs" => {
                 let value = next_arg_value(raw, &mut i, "--confirm-caught-runs");
                 confirm_caught_runs = match value.parse::<usize>() {
@@ -468,6 +487,7 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
         infra_failure_patterns,
         env,
         env_inherit,
+        console_report,
         confirm_caught_runs,
         jobs,
         test_args,
@@ -2430,14 +2450,55 @@ fn print_migration_banner(lab: &LabOutcome) {
     println!("  See CHANGELOG.md for how to adjust `fail_on`.");
 }
 
-fn print_report(lab: &LabOutcome) {
+/// How much of the report goes to stdout.
+///
+/// Everything is written to `mutants.out` in every mode; this only decides what
+/// a reader sees without unzipping it. Set by the rule's `console_report`
+/// attribute, which defaults to `Missed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConsoleReport {
+    /// Counts, score and exit code only.
+    Summary,
+    /// Every verdict and the names of the interesting mutants, no diff bodies.
+    Missed,
+    /// Diff bodies too.
+    Full,
+}
+
+impl ConsoleReport {
+    fn parse(value: &str) -> Option<ConsoleReport> {
+        match value {
+            "summary" => Some(ConsoleReport::Summary),
+            "missed" => Some(ConsoleReport::Missed),
+            "full" => Some(ConsoleReport::Full),
+            _ => None,
+        }
+    }
+
+    /// Whether per-mutant verdicts and the per-category name lists print.
+    fn lists_mutants(self) -> bool {
+        self != ConsoleReport::Summary
+    }
+
+    /// Whether a named mutant is followed by its diff.
+    fn prints_diffs(self) -> bool {
+        self == ConsoleReport::Full
+    }
+}
+
+/// Where to look for what a mode left out.
+const ARTIFACT_POINTER: &str = "Full diffs are in mutants.out/diff/ (test.outputs/outputs.zip).";
+
+fn print_report(lab: &LabOutcome, mode: ConsoleReport) {
     println!("Generated {} mutants", lab.total_mutants);
-    for outcome in lab.mutant_outcomes() {
-        let mutant = outcome
-            .scenario
-            .mutant()
-            .expect("mutant outcomes carry a mutant");
-        println!("  {} - {}", mutant.name, outcome.summary().label());
+    if mode.lists_mutants() {
+        for outcome in lab.mutant_outcomes() {
+            let mutant = outcome
+                .scenario
+                .mutant()
+                .expect("mutant outcomes carry a mutant");
+            println!("  {} - {}", mutant.name, outcome.summary().label());
+        }
     }
 
     println!();
@@ -2463,48 +2524,58 @@ fn print_report(lab: &LabOutcome) {
         ),
     }
 
-    for (summary, heading) in [
-        (
-            SummaryOutcome::MissedMutant,
-            "Missed mutants (surviving mutants \u{2014} test gaps):",
-        ),
-        (SummaryOutcome::Timeout, "Timed out mutants:"),
-        (SummaryOutcome::Failure, "Unclassified failures:"),
-    ] {
-        let outcomes: Vec<&ScenarioOutcome> = lab.outcomes_with_summary(summary).collect();
-        if outcomes.is_empty() {
-            continue;
-        }
-        println!();
-        println!("{}", heading);
-        for outcome in outcomes {
-            let mutant = outcome
-                .scenario
-                .mutant()
-                .expect("mutant outcomes carry a mutant");
-            println!("  - {}", mutant.name);
-            for line in mutant.diff.lines() {
-                println!("    {}", line);
+    if mode.lists_mutants() {
+        for (summary, heading) in [
+            (
+                SummaryOutcome::MissedMutant,
+                "Missed mutants (surviving mutants \u{2014} test gaps):",
+            ),
+            (SummaryOutcome::Timeout, "Timed out mutants:"),
+            (SummaryOutcome::Failure, "Unclassified failures:"),
+        ] {
+            let outcomes: Vec<&ScenarioOutcome> = lab.outcomes_with_summary(summary).collect();
+            if outcomes.is_empty() {
+                continue;
             }
             println!();
+            println!("{}", heading);
+            for outcome in outcomes {
+                let mutant = outcome
+                    .scenario
+                    .mutant()
+                    .expect("mutant outcomes carry a mutant");
+                println!("  - {}", mutant.name);
+                if mode.prints_diffs() {
+                    for line in mutant.diff.lines() {
+                        println!("    {}", line);
+                    }
+                    println!();
+                }
+            }
+        }
+
+        // Unviable mutants are listed without diffs in every mode: they say
+        // nothing about test quality, and their compile errors go to the log
+        // artifacts instead.
+        let unviable: Vec<&ScenarioOutcome> = lab
+            .outcomes_with_summary(SummaryOutcome::Unviable)
+            .collect();
+        if !unviable.is_empty() {
+            println!();
+            println!("Unviable mutants (did not compile; excluded from the score):");
+            for outcome in unviable {
+                let mutant = outcome
+                    .scenario
+                    .mutant()
+                    .expect("mutant outcomes carry a mutant");
+                println!("  - {}", mutant.name);
+            }
         }
     }
 
-    // Unviable mutants are listed without diffs: they say nothing about test
-    // quality, and their compile errors go to the log artifacts instead.
-    let unviable: Vec<&ScenarioOutcome> = lab
-        .outcomes_with_summary(SummaryOutcome::Unviable)
-        .collect();
-    if !unviable.is_empty() {
+    if !mode.prints_diffs() && lab.total_mutants > 0 {
         println!();
-        println!("Unviable mutants (did not compile; excluded from the score):");
-        for outcome in unviable {
-            let mutant = outcome
-                .scenario
-                .mutant()
-                .expect("mutant outcomes carry a mutant");
-            println!("  - {}", mutant.name);
-        }
+        println!("{}", ARTIFACT_POINTER);
     }
 
     print_migration_banner(lab);
@@ -3102,7 +3173,7 @@ fn run() -> i32 {
         return 0;
     }
 
-    print_report(&lab);
+    print_report(&lab, args.console_report);
     if !not_run.is_empty() {
         println!();
         println!(
@@ -3343,6 +3414,7 @@ mod tests {
             infra_failure_patterns: Vec::new(),
             env: Vec::new(),
             env_inherit: Vec::new(),
+            console_report: ConsoleReport::Full,
             confirm_caught_runs: 0,
             jobs: 1,
             test_args: Vec::new(),

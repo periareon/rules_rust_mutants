@@ -66,6 +66,25 @@ rust_mutation_test(
     crate = ":survivor_example",
 )
 
+# The three `console_report` modes over one crate with survivors, so the
+# amounts they print can be compared against each other rather than asserted in
+# isolation. All three fail, because the crate has surviving mutants: what
+# changes is how much of the report says so.
+[
+    rust_mutation_test(
+        name = "survivor_console_{}_mutation_test".format(mode),
+        size = "small",
+        console_report = mode,
+        crate = ":survivor_example",
+        tags = ["manual"],
+    )
+    for mode in [
+        "summary",
+        "missed",
+        "full",
+    ]
+]
+
 # `crate` pointing at a `rust_test` rather than a `rust_library`. rust_test
 # provides CrateInfo (only staticlib/cdylib provide TestCrateInfo), so this
 # resolves through the same path.
@@ -1063,6 +1082,17 @@ sh_test(
     size = "small",
     srcs = ["hermetic_env_support_test.sh"],
     data = [":hermetic_env_example_mutation_test"],
+)
+
+sh_test(
+    name = "console_report_support_test",
+    size = "small",
+    srcs = ["console_report_support_test.sh"],
+    data = [
+        ":survivor_console_full_mutation_test",
+        ":survivor_console_missed_mutation_test",
+        ":survivor_console_summary_mutation_test",
+    ],
 )
 
 sh_test(
