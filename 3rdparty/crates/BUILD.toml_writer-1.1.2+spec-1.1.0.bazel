@@ -17,7 +17,7 @@ cargo_toml_env_vars(
 )
 
 rust_library(
-    name = "toml_datetime",
+    name = "toml_writer",
     srcs = glob(
         include = ["**/*.rs"],
         allow_empty = True,
@@ -35,10 +35,11 @@ rust_library(
         ],
     ),
     crate_features = [
-        "serde",
+        "alloc",
+        "std",
     ],
     crate_root = "src/lib.rs",
-    edition = "2021",
+    edition = "2024",
     rustc_env_files = [
         ":cargo_toml_env_vars",
     ],
@@ -47,7 +48,7 @@ rust_library(
     ],
     tags = [
         "cargo-bazel",
-        "crate-name=toml_datetime",
+        "crate-name=toml_writer",
         "manual",
         "noclippy",
         "norustfmt",
@@ -96,8 +97,5 @@ rust_library(
         "@rules_rust//rust/platform:x86_64-unknown-uefi": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    version = "0.6.11",
-    deps = [
-        "@rules_rust_mutants_deps__serde-1.0.228//:serde",
-    ],
+    version = "1.1.2+spec-1.1.0",
 )

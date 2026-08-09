@@ -17,7 +17,7 @@ cargo_toml_env_vars(
 )
 
 rust_library(
-    name = "toml_edit",
+    name = "winnow",
     srcs = glob(
         include = ["**/*.rs"],
         allow_empty = True,
@@ -34,11 +34,6 @@ rust_library(
             "WORKSPACE.bazel",
         ],
     ),
-    crate_features = [
-        "display",
-        "parse",
-        "serde",
-    ],
     crate_root = "src/lib.rs",
     edition = "2021",
     rustc_env_files = [
@@ -49,7 +44,7 @@ rust_library(
     ],
     tags = [
         "cargo-bazel",
-        "crate-name=toml_edit",
+        "crate-name=winnow",
         "manual",
         "noclippy",
         "norustfmt",
@@ -98,13 +93,5 @@ rust_library(
         "@rules_rust//rust/platform:x86_64-unknown-uefi": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    version = "0.22.27",
-    deps = [
-        "@rules_rust_mutants_deps__indexmap-2.13.0//:indexmap",
-        "@rules_rust_mutants_deps__serde-1.0.228//:serde",
-        "@rules_rust_mutants_deps__serde_spanned-0.6.9//:serde_spanned",
-        "@rules_rust_mutants_deps__toml_datetime-0.6.11//:toml_datetime",
-        "@rules_rust_mutants_deps__toml_write-0.1.2//:toml_write",
-        "@rules_rust_mutants_deps__winnow-0.7.14//:winnow",
-    ],
+    version = "1.0.4",
 )

@@ -1,0 +1,10 @@
+Only `test/multifile/math.rs` is touched, and only its second line, so the
+mutants of `is_positive` and `add_if_positive` in `lib.rs` must all be skipped.
+
+diff --git a/test/multifile/math.rs b/test/multifile/math.rs
+--- a/test/multifile/math.rs
++++ b/test/multifile/math.rs
+@@ -1,2 +1,3 @@
+ pub fn add(a: i32, b: i32) -> i32 {
++    a + b
+ }

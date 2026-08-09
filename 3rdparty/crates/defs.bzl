@@ -304,6 +304,7 @@ _NORMAL_DEPENDENCIES = {
             "console": Label("@rules_rust_mutants_deps//:console-0.15.11"),
             "ctrlc": Label("@rules_rust_mutants_deps//:ctrlc-3.5.2"),
             "fastrand": Label("@rules_rust_mutants_deps//:fastrand-2.3.0"),
+            "filetime": Label("@rules_rust_mutants_deps//:filetime-0.2.27"),
             "flickzeug": Label("@rules_rust_mutants_deps//:flickzeug-0.4.5"),
             "fs2": Label("@rules_rust_mutants_deps//:fs2-0.4.3"),
             "globset": Label("@rules_rust_mutants_deps//:globset-0.4.18"),
@@ -311,6 +312,7 @@ _NORMAL_DEPENDENCIES = {
             "itertools": Label("@rules_rust_mutants_deps//:itertools-0.13.0"),
             "jiff": Label("@rules_rust_mutants_deps//:jiff-0.1.29"),
             "jobserver": Label("@rules_rust_mutants_deps//:jobserver-0.1.34"),
+            "libc": Label("@rules_rust_mutants_deps//:libc-0.2.182"),
             "nextest-metadata": Label("@rules_rust_mutants_deps//:nextest-metadata-0.12.3"),
             "num_cpus": Label("@rules_rust_mutants_deps//:num_cpus-1.17.0"),
             "nutmeg": Label("@rules_rust_mutants_deps//:nutmeg-0.1.5"),
@@ -326,7 +328,7 @@ _NORMAL_DEPENDENCIES = {
             "syn": Label("@rules_rust_mutants_deps//:syn-2.0.117"),
             "tempfile": Label("@rules_rust_mutants_deps//:tempfile-3.26.0"),
             "test-log": Label("@rules_rust_mutants_deps//:test-log-0.2.19"),
-            "toml": Label("@rules_rust_mutants_deps//:toml-0.8.23"),
+            "toml": Label("@rules_rust_mutants_deps//:toml-1.1.4+spec-1.1.0"),
             "tracing": Label("@rules_rust_mutants_deps//:tracing-0.1.44"),
             "tracing-subscriber": Label("@rules_rust_mutants_deps//:tracing-subscriber-0.3.22"),
             "whoami": Label("@rules_rust_mutants_deps//:whoami-1.6.1"),
@@ -1891,12 +1893,12 @@ def crate_repositories():
 
     maybe(
         http_archive,
-        name = "rules_rust_mutants_deps__serde_spanned-0.6.9",
-        sha256 = "bf41e0cfaf7226dca15e8197172c295a782857fcb97fad1808a166870dee75a3",
+        name = "rules_rust_mutants_deps__serde_spanned-1.1.1",
+        sha256 = "6662b5879511e06e8999a8a235d848113e942c9124f211511b16466ee2995f26",
         type = "tar.gz",
-        urls = ["https://static.crates.io/crates/serde_spanned/0.6.9/download"],
-        strip_prefix = "serde_spanned-0.6.9",
-        build_file = Label("//3rdparty/crates:BUILD.serde_spanned-0.6.9.bazel"),
+        urls = ["https://static.crates.io/crates/serde_spanned/1.1.1/download"],
+        strip_prefix = "serde_spanned-1.1.1",
+        build_file = Label("//3rdparty/crates:BUILD.serde_spanned-1.1.1.bazel"),
     )
 
     maybe(
@@ -2091,42 +2093,42 @@ def crate_repositories():
 
     maybe(
         http_archive,
-        name = "rules_rust_mutants_deps__toml-0.8.23",
-        sha256 = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362",
+        name = "rules_rust_mutants_deps__toml-1.1.4-spec-1.1.0",
+        sha256 = "3aace63f4bbcdfc2c965b059de67119c89c4017a70d633be6c104910f67056f5",
         type = "tar.gz",
-        urls = ["https://static.crates.io/crates/toml/0.8.23/download"],
-        strip_prefix = "toml-0.8.23",
-        build_file = Label("//3rdparty/crates:BUILD.toml-0.8.23.bazel"),
+        urls = ["https://static.crates.io/crates/toml/1.1.4+spec-1.1.0/download"],
+        strip_prefix = "toml-1.1.4+spec-1.1.0",
+        build_file = Label("//3rdparty/crates:BUILD.toml-1.1.4+spec-1.1.0.bazel"),
     )
 
     maybe(
         http_archive,
-        name = "rules_rust_mutants_deps__toml_datetime-0.6.11",
-        sha256 = "22cddaf88f4fbc13c51aebbf5f8eceb5c7c5a9da2ac40a13519eb5b0a0e8f11c",
+        name = "rules_rust_mutants_deps__toml_datetime-1.1.1-spec-1.1.0",
+        sha256 = "3165f65f62e28e0115a00b2ebdd37eb6f3b641855f9d636d3cd4103767159ad7",
         type = "tar.gz",
-        urls = ["https://static.crates.io/crates/toml_datetime/0.6.11/download"],
-        strip_prefix = "toml_datetime-0.6.11",
-        build_file = Label("//3rdparty/crates:BUILD.toml_datetime-0.6.11.bazel"),
+        urls = ["https://static.crates.io/crates/toml_datetime/1.1.1+spec-1.1.0/download"],
+        strip_prefix = "toml_datetime-1.1.1+spec-1.1.0",
+        build_file = Label("//3rdparty/crates:BUILD.toml_datetime-1.1.1+spec-1.1.0.bazel"),
     )
 
     maybe(
         http_archive,
-        name = "rules_rust_mutants_deps__toml_edit-0.22.27",
-        sha256 = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a",
+        name = "rules_rust_mutants_deps__toml_parser-1.1.3-spec-1.1.0",
+        sha256 = "1d38ac1cf9b95face32296c0a3ede1fdc270627c9d9c02a7274dd6d960dc4d56",
         type = "tar.gz",
-        urls = ["https://static.crates.io/crates/toml_edit/0.22.27/download"],
-        strip_prefix = "toml_edit-0.22.27",
-        build_file = Label("//3rdparty/crates:BUILD.toml_edit-0.22.27.bazel"),
+        urls = ["https://static.crates.io/crates/toml_parser/1.1.3+spec-1.1.0/download"],
+        strip_prefix = "toml_parser-1.1.3+spec-1.1.0",
+        build_file = Label("//3rdparty/crates:BUILD.toml_parser-1.1.3+spec-1.1.0.bazel"),
     )
 
     maybe(
         http_archive,
-        name = "rules_rust_mutants_deps__toml_write-0.1.2",
-        sha256 = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801",
+        name = "rules_rust_mutants_deps__toml_writer-1.1.2-spec-1.1.0",
+        sha256 = "7d56353a2a665ad0f41a421187180aab746c8c325620617ad883a99a1cbe66d2",
         type = "tar.gz",
-        urls = ["https://static.crates.io/crates/toml_write/0.1.2/download"],
-        strip_prefix = "toml_write-0.1.2",
-        build_file = Label("//3rdparty/crates:BUILD.toml_write-0.1.2.bazel"),
+        urls = ["https://static.crates.io/crates/toml_writer/1.1.2+spec-1.1.0/download"],
+        strip_prefix = "toml_writer-1.1.2+spec-1.1.0",
+        build_file = Label("//3rdparty/crates:BUILD.toml_writer-1.1.2+spec-1.1.0.bazel"),
     )
 
     maybe(
@@ -2721,12 +2723,12 @@ def crate_repositories():
 
     maybe(
         http_archive,
-        name = "rules_rust_mutants_deps__winnow-0.7.14",
-        sha256 = "5a5364e9d77fcdeeaa6062ced926ee3381faa2ee02d3eb83a5c27a8825540829",
+        name = "rules_rust_mutants_deps__winnow-1.0.4",
+        sha256 = "23b97319f7b8343df12cc98938e5c3eb436064524c8d2b4e30a1d3a36eecdf81",
         type = "tar.gz",
-        urls = ["https://static.crates.io/crates/winnow/0.7.14/download"],
-        strip_prefix = "winnow-0.7.14",
-        build_file = Label("//3rdparty/crates:BUILD.winnow-0.7.14.bazel"),
+        urls = ["https://static.crates.io/crates/winnow/1.0.4/download"],
+        strip_prefix = "winnow-1.0.4",
+        build_file = Label("//3rdparty/crates:BUILD.winnow-1.0.4.bazel"),
     )
 
     maybe(
@@ -2829,6 +2831,7 @@ def crate_repositories():
         struct(repo = "rules_rust_mutants_deps__console-0.15.11", is_dev_dep = False),
         struct(repo = "rules_rust_mutants_deps__ctrlc-3.5.2", is_dev_dep = False),
         struct(repo = "rules_rust_mutants_deps__fastrand-2.3.0", is_dev_dep = False),
+        struct(repo = "rules_rust_mutants_deps__filetime-0.2.27", is_dev_dep = False),
         struct(repo = "rules_rust_mutants_deps__flickzeug-0.4.5", is_dev_dep = False),
         struct(repo = "rules_rust_mutants_deps__fs2-0.4.3", is_dev_dep = False),
         struct(repo = "rules_rust_mutants_deps__globset-0.4.18", is_dev_dep = False),
@@ -2837,6 +2840,7 @@ def crate_repositories():
         struct(repo = "rules_rust_mutants_deps__itertools-0.13.0", is_dev_dep = False),
         struct(repo = "rules_rust_mutants_deps__jiff-0.1.29", is_dev_dep = False),
         struct(repo = "rules_rust_mutants_deps__jobserver-0.1.34", is_dev_dep = False),
+        struct(repo = "rules_rust_mutants_deps__libc-0.2.182", is_dev_dep = False),
         struct(repo = "rules_rust_mutants_deps__mutants-0.0.3", is_dev_dep = False),
         struct(repo = "rules_rust_mutants_deps__nextest-metadata-0.12.3", is_dev_dep = False),
         struct(repo = "rules_rust_mutants_deps__nix-0.30.1", is_dev_dep = False),
@@ -2855,7 +2859,7 @@ def crate_repositories():
         struct(repo = "rules_rust_mutants_deps__syn-2.0.117", is_dev_dep = False),
         struct(repo = "rules_rust_mutants_deps__tempfile-3.26.0", is_dev_dep = False),
         struct(repo = "rules_rust_mutants_deps__test-log-0.2.19", is_dev_dep = False),
-        struct(repo = "rules_rust_mutants_deps__toml-0.8.23", is_dev_dep = False),
+        struct(repo = "rules_rust_mutants_deps__toml-1.1.4-spec-1.1.0", is_dev_dep = False),
         struct(repo = "rules_rust_mutants_deps__tracing-0.1.44", is_dev_dep = False),
         struct(repo = "rules_rust_mutants_deps__tracing-subscriber-0.3.22", is_dev_dep = False),
         struct(repo = "rules_rust_mutants_deps__whoami-1.6.1", is_dev_dep = False),

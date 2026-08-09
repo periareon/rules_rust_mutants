@@ -1,0 +1,79 @@
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_proc_macro.bzl", "rust_proc_macro")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+load("@rules_rust_mutants//:defs.bzl", rules_rust_mutation_test = "rust_mutation_test")
+load("@rules_rust_mutants//rs:defs.bzl", "rust_mutation_test")
+load(":analysis_tests.bzl", "wrong_entry_point_test")
+
+rust_library(
+    name = "example",
+    srcs = ["lib.rs"],
+    edition = "2021",
+)
+
+rust_test(
+    name = "example_test",
+    crate = ":example",
+)
+
+rust_mutation_test(
+    name = "example_mutation_test",
+    crate = ":example",
+    test_targets = [":example_test"],
+)
+
+# A proc-macro whose own dependency the mutated crate also uses, which is how
+# every rules_rs crate with a `serde_derive`-shaped dependency looks: `:shared`
+# reaches the plan once for the exec platform and once for the target platform,
+# with two artifacts and one runfiles path between them. Only the target-platform
+# copy is ever rebuilt.
+rust_library(
+    name = "shared",
+    srcs = ["shared.rs"],
+    edition = "2021",
+)
+
+rust_proc_macro(
+    name = "label_macro",
+    srcs = ["label_macro.rs"],
+    edition = "2021",
+    deps = [":shared"],
+)
+
+rust_library(
+    name = "user",
+    srcs = ["user.rs"],
+    edition = "2021",
+    proc_macro_deps = [":label_macro"],
+    deps = [":shared"],
+)
+
+rust_test(
+    name = "user_test",
+    crate = ":user",
+)
+
+rust_mutation_test(
+    name = "user_mutation_test",
+    crate = ":user",
+    test_targets = [":user_test"],
+)
+
+# Which entry point a crate needs is decided by the ruleset that built it, and
+# getting it wrong is the one mistake unique to having two. `:example` is a
+# rules_rs crate; the rules_rust flavour of the rule cannot see its `CrateInfo`,
+# because Starlark provider identity includes the repository that defines it.
+#
+# This is the only workspace that can check it: it is the only one with both
+# rule sets loaded.
+rules_rust_mutation_test(
+    name = "wrong_entry_point_subject",
+    crate = ":example",
+    tags = ["manual"],
+)
+
+wrong_entry_point_test(
+    name = "wrong_entry_point_test",
+    size = "small",
+    target_under_test = ":wrong_entry_point_subject",
+)

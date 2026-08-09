@@ -12,16 +12,22 @@ crates_vendor(
     generate_build_scripts = True,
     manifests = ["@cargo_mutants_src//:Cargo.toml"],
     mode = "remote",
-    packages = {},
+    # The runner's own dependency, not cargo-mutants'. It is already in the
+    # vendored set as a transitive dependency; naming it here is what gives it
+    # an alias in `//3rdparty/crates` for `//private:runner` to depend on.
+    packages = {"libc": crate.spec(version = "0.2.182")},
     repository_name = "rules_rust_mutants_deps",
     tags = ["manual"],
 )
 
+# Stardoc in `//docs` is the only consumer; named explicitly because the
+# generated reference is a published artifact and should not break silently if
+# the package default narrows.
 bzl_library(
     name = "bzl_lib",
     srcs = [
         "//3rdparty/crates:crates.bzl",
         "//3rdparty/crates:defs.bzl",
     ],
-    visibility = ["//:__pkg__"],
+    visibility = ["//docs:__pkg__"],
 )

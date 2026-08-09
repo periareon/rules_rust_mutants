@@ -176,6 +176,18 @@ alias(
 )
 
 alias(
+    name = "filetime-0.2.27",
+    actual = "@rules_rust_mutants_deps__filetime-0.2.27//:filetime",
+    tags = ["manual"],
+)
+
+alias(
+    name = "filetime",
+    actual = "@rules_rust_mutants_deps__filetime-0.2.27//:filetime",
+    tags = ["manual"],
+)
+
+alias(
     name = "flickzeug-0.4.5",
     actual = "@rules_rust_mutants_deps__flickzeug-0.4.5//:flickzeug",
     tags = ["manual"],
@@ -292,6 +304,18 @@ alias(
 alias(
     name = "lazy_static",
     actual = "@rules_rust_mutants_deps__lazy_static-1.5.0//:lazy_static",
+    tags = ["manual"],
+)
+
+alias(
+    name = "libc-0.2.182",
+    actual = "@rules_rust_mutants_deps__libc-0.2.182//:libc",
+    tags = ["manual"],
+)
+
+alias(
+    name = "libc",
+    actual = "@rules_rust_mutants_deps__libc-0.2.182//:libc",
     tags = ["manual"],
 )
 
@@ -548,14 +572,14 @@ alias(
 )
 
 alias(
-    name = "toml-0.8.23",
-    actual = "@rules_rust_mutants_deps__toml-0.8.23//:toml",
+    name = "toml-1.1.4+spec-1.1.0",
+    actual = "@rules_rust_mutants_deps__toml-1.1.4-spec-1.1.0//:toml",
     tags = ["manual"],
 )
 
 alias(
     name = "toml",
-    actual = "@rules_rust_mutants_deps__toml-0.8.23//:toml",
+    actual = "@rules_rust_mutants_deps__toml-1.1.4-spec-1.1.0//:toml",
     tags = ["manual"],
 )
 

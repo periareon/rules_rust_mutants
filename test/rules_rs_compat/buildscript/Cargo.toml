@@ -1,0 +1,14 @@
+# A workspace whose only purpose is to pull in a dependency that runs a build
+# script. `serde` does, and rules_rs emits a build script's outputs as a
+# TreeArtifact (`<crate>_bs.crf`) -- which is what the params-writing action
+# used to fail to expand. Pinned exactly so the reproducer cannot drift.
+[package]
+name = "buildscript_fixture"
+version = "0.0.0"
+edition = "2021"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+serde = { version = "=1.0.228", features = ["derive"] }

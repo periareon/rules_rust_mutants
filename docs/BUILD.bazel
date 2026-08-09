@@ -1,6 +1,46 @@
+load("@bazel_skylib//:bzl_library.bzl", "bzl_library")
 load("@rules_rust_mdbook//:defs.bzl", "mdbook", "mdbook_server")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@stardoc//stardoc:stardoc.bzl", "stardoc")
+
+# The `bzl_library` targets live here rather than beside the sources they
+# name, because stardoc is their only consumer and it is only ever built from
+# this package. Keeping them next to the sources meant `//:BUILD.bazel` and
+# `//private:BUILD.bazel` each loading bazel_skylib for a target nothing in a
+# consumer's build ever reaches.
+bzl_library(
+    name = "defs_bzl_lib",
+    srcs = [
+        "//:defs.bzl",
+        "//:extensions.bzl",
+        "//:repositories.bzl",
+        "//rs:defs.bzl",
+    ],
+    deps = [
+        ":private_bzl_lib",
+        "//3rdparty:bzl_lib",
+    ],
+)
+
+# Listed explicitly rather than globbed: a glob would silently start
+# documenting a new private file, and the two per-ruleset leaves are the ones
+# that decide which Rust rule set gets loaded.
+bzl_library(
+    name = "private_bzl_lib",
+    srcs = [
+        "//private:mutation_compile.bzl",
+        "//private:mutation_plan_aspect.bzl",
+        "//private:mutation_test.bzl",
+        "//private:mutation_test_rules_rs.bzl",
+        "//private:mutation_test_rules_rust.bzl",
+        "//private:rust_api_rules_rs.bzl",
+        "//private:rust_api_rules_rust.bzl",
+    ],
+    deps = [
+        "@rules_rs_rules_rust//rust:bzl_lib",
+        "@rules_rust//rust:bzl_lib",
+    ],
+)
 
 stardoc(
     name = "rules",
@@ -8,12 +48,29 @@ stardoc(
     input = "//:defs.bzl",
     table_of_contents_template = "@stardoc//stardoc:templates/markdown_tables/table_of_contents.vm",
     tags = ["manual"],
-    deps = ["//:bzl_lib"],
+    deps = [":defs_bzl_lib"],
+)
+
+# The attribute reference. `rust_mutation_test` is exported as a macro, and
+# stardoc cannot see through `**kwargs`, so the underlying rule is documented
+# directly.
+#
+# Generated from the `@rules_rust` leaf. The `@rules_rs` one has the identical
+# attribute set -- both come from one factory -- and documenting it as well
+# would only produce a second copy under a different heading.
+stardoc(
+    name = "attributes",
+    out = "src/attributes.md",
+    input = "//private:mutation_test_rules_rust.bzl",
+    table_of_contents_template = "@stardoc//stardoc:templates/markdown_tables/table_of_contents.vm",
+    tags = ["manual"],
+    deps = [":private_bzl_lib"],
 )
 
 mdbook(
     name = "book",
     srcs = glob(["src/**/*.md"]) + [
+        ":attributes",
         ":rules",
     ],
     book = "book.toml",

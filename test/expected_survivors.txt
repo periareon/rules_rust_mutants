@@ -1,0 +1,19 @@
+# Mutants that are known to survive, one per line.
+#
+# Regenerate with:
+#   bazel run @@//test:expected_survivors_mutation_test.update
+#
+# Entries are `path: description` with no line:col, so an unrelated edit
+# above a mutant does not churn this file.
+#
+# A survivor that is not listed here fails the build, and so does a listed
+# mutant that no longer survives.
+test/survivor/lib.rs: replace call_untested -> i32 with -1
+test/survivor/lib.rs: replace call_untested -> i32 with 0
+test/survivor/lib.rs: replace call_untested -> i32 with 1
+test/survivor/untested.rs: replace > with < in classify
+test/survivor/untested.rs: replace > with == in classify
+test/survivor/untested.rs: replace > with >= in classify
+test/survivor/untested.rs: replace classify -> i32 with -1
+test/survivor/untested.rs: replace classify -> i32 with 0
+test/survivor/untested.rs: replace classify -> i32 with 1

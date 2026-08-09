@@ -47,6 +47,10 @@ jobs:
       - name: Test (Unix)
         run: bazel ${BAZEL_STARTUP_FLAGS[@]} test --config=strict //...
         if: startswith(runner.os, 'Windows') != true
+      - name: Test rules_rs compatibility (Unix)
+        working-directory: test/rules_rs_compat
+        run: bazel ${BAZEL_STARTUP_FLAGS[@]} test //...
+        if: startswith(runner.os, 'Windows') != true
       - name: Test (Windows)
         run: bazel $env:BAZEL_STARTUP_FLAGS test --config=strict //...
         if: startswith(runner.os, 'Windows')

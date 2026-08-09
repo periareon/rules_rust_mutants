@@ -5,6 +5,12 @@
 /MODULE.bazel.lock
 user.bazelrc
 
+# `bazel run` of a mutation target starts in the workspace rather than in
+# runfiles, and the runner creates `external -> ../` next to wherever it starts
+# so the `external/repo/...` spelling in rustc arguments resolves. Nothing
+# needs the one that lands here; it has been committed by accident before.
+/external
+
 # rust-analyzer
 rust-project.json
 

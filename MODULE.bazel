@@ -1,15 +1,29 @@
 """rules_rust_mutants"""
 
+# Keep `version` in lockstep with `VERSION` in //:version.bzl.
 module(
     name = "rules_rust_mutants",
-    version = "0.69.1",
+    version = "0.70.0",
 )
 
 bazel_dep(name = "rules_rust", version = "0.69.0")
-bazel_dep(name = "bazel_features", version = "1.32.0")
+bazel_dep(name = "rules_rs", version = "0.0.102")
+
+# 1.8.2 rather than something newer: this is rules_rust's own floor, and a
+# consumer should not have to raise theirs to take this module.
 bazel_dep(name = "bazel_skylib", version = "1.8.2")
-bazel_dep(name = "platforms", version = "1.0.0")
-bazel_dep(name = "rules_shell", version = "0.6.1")
+
+# Both are used only by `//test` and `//docs`; a consumer of this module
+# never loads either, so neither belongs in its dependency graph.
+bazel_dep(name = "platforms", version = "1.1.0", dev_dependency = True)
+bazel_dep(name = "rules_shell", version = "0.6.1", dev_dependency = True)
+
+# rules_rs builds Rust targets through a patched rules_rust repository created
+# by this extension. Import that exact repository under a distinct apparent
+# name: provider and toolchain identities are repository-specific, so fetching
+# another copy of the same sources would not be compatible.
+rules_rs_rules_rust_ext = use_extension("@rules_rs//rs:rules_rust.bzl", "rules_rust")
+use_repo(rules_rs_rules_rust_ext, rules_rs_rules_rust = "rules_rust")
 
 rust_ext = use_extension("//:extensions.bzl", "rust_ext")
 use_repo(
@@ -28,6 +42,7 @@ use_repo(
     "rules_rust_mutants_deps__cp_r-0.5.2",
     "rules_rust_mutants_deps__ctrlc-3.5.2",
     "rules_rust_mutants_deps__fastrand-2.3.0",
+    "rules_rust_mutants_deps__filetime-0.2.27",
     "rules_rust_mutants_deps__flickzeug-0.4.5",
     "rules_rust_mutants_deps__fs2-0.4.3",
     "rules_rust_mutants_deps__globset-0.4.18",
@@ -38,6 +53,7 @@ use_repo(
     "rules_rust_mutants_deps__jiff-0.1.29",
     "rules_rust_mutants_deps__jobserver-0.1.34",
     "rules_rust_mutants_deps__lazy_static-1.5.0",
+    "rules_rust_mutants_deps__libc-0.2.182",
     "rules_rust_mutants_deps__mutants-0.0.3",
     "rules_rust_mutants_deps__nextest-metadata-0.12.3",
     "rules_rust_mutants_deps__nix-0.30.1",
@@ -59,7 +75,7 @@ use_repo(
     "rules_rust_mutants_deps__syn-2.0.117",
     "rules_rust_mutants_deps__tempfile-3.26.0",
     "rules_rust_mutants_deps__test-log-0.2.19",
-    "rules_rust_mutants_deps__toml-0.8.23",
+    "rules_rust_mutants_deps__toml-1.1.4-spec-1.1.0",
     "rules_rust_mutants_deps__tracing-0.1.44",
     "rules_rust_mutants_deps__tracing-subscriber-0.3.22",
     "rules_rust_mutants_deps__walkdir-2.5.0",
@@ -68,3 +84,10 @@ use_repo(
 
 bazel_dep(name = "rules_rust_mdbook", version = "0.69.0", dev_dependency = True)
 bazel_dep(name = "stardoc", version = "0.8.0", dev_dependency = True)
+
+# Used only by `//test:service_test_*`, which exercises `test_targets` against a
+# real wrapped test binary. Testing against the actual `svcinit` rather than a
+# homegrown stand-in is the point: a stand-in would model our understanding of
+# the protocol, which is exactly the thing under test. It costs a Go SDK
+# download and rules_go/gazelle/bazel_lib on every CI platform.
+bazel_dep(name = "rules_itest", version = "0.0.56", dev_dependency = True)

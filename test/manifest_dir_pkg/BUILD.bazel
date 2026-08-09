@@ -1,0 +1,12 @@
+load("@rules_rust//rust:defs.bzl", "rust_library")
+
+# Visible to //test, which mutation-tests this crate through a `rust_test` of
+# its own to cover the cross-package manifest directory.
+package(default_visibility = ["//test:__pkg__"])
+
+rust_library(
+    name = "manifest_dir_pkg",
+    srcs = ["src/lib.rs"],
+    compile_data = ["data/message.txt"],
+    edition = "2021",
+)
