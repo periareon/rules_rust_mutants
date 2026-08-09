@@ -17,6 +17,7 @@ exports_files(glob(["*.bzl"]))
 # Kept in one place so the binary and its unit test cannot drift apart as the
 # runner grows modules.
 RUNNER_SRCS = [
+    "enumerate.rs",
     "glob.rs",
     "merge.rs",
     "mutants_json.rs",

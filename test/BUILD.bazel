@@ -5,6 +5,7 @@ load("//:defs.bzl", "rust_mutation_test")
 load(
     ":analysis_tests.bzl",
     "diff_scoped_baseline_test",
+    "enumeration_action_test",
     "unreachable_test_target_test",
 )
 
@@ -188,6 +189,33 @@ rust_mutation_test(
     crate = ":multifile_example",
     incremental = False,
     tags = ["manual"],
+)
+
+# A crate one of whose sources is generated, so its exec-root path and the
+# runfiles path its mutants are named after differ. Build-time enumeration
+# reads the first and has to name the second.
+genrule(
+    name = "generated_source_gen",
+    srcs = ["generated_source/generated.rs.tmpl"],
+    outs = ["generated_source/generated.rs"],
+    cmd = "cp $< $@",
+)
+
+rust_library(
+    name = "generated_source_example",
+    srcs = [
+        "generated_source/lib.rs",
+        ":generated_source_gen",
+    ],
+    edition = "2021",
+    lint_config = ":mutation_fixture_lints",
+)
+
+rust_mutation_test(
+    name = "generated_source_mutation_test",
+    size = "small",
+    console_report = "full",
+    crate = ":generated_source_example",
 )
 
 # A crate that builds with LTO, which is the case the incremental guard is for.
@@ -435,6 +463,12 @@ diff_scoped_baseline_test(
     name = "diff_scoped_baseline_test",
     size = "small",
     target_under_test = ":diff_scoped_baseline_subject",
+)
+
+enumeration_action_test(
+    name = "enumeration_action_test",
+    size = "small",
+    target_under_test = ":example_mutation_test",
 )
 
 # A test target whose harness falls over. The mutants must not be scored
@@ -1075,6 +1109,16 @@ sh_test(
     data = [
         ":infinite_loop_example_mutation_test",
         ":infinite_loop_strict_example_mutation_test",
+    ],
+)
+
+sh_test(
+    name = "build_time_enumeration_test",
+    size = "medium",
+    srcs = ["build_time_enumeration_test.sh"],
+    data = [
+        ":generated_source_mutation_test",
+        ":multifile_example_mutation_test",
     ],
 )
 

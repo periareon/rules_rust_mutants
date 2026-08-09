@@ -37,6 +37,32 @@ Caught 3 of 3 viable mutants (100%); 1 unviable excluded
 `SURVIVED` is now spelled `MISSED`, matching cargo-mutants. Anything grepping
 the output for `SURVIVED` needs updating.
 
+### Changed — mutants are enumerated once, at build time
+
+Working out which mutants a crate has is one `cargo-mutants --list` process per
+source file. It used to run inside every test action, so a four-shard campaign
+did the whole crate four times on every run and Bazel cached none of it.
+
+It is now an ordinary build action — `--list` parses sources and nothing else,
+which is what makes that legal — and every shard reads its output. The saving is
+the enumeration cost times shards minus one on every run, plus full caching and
+remoting of enumeration across runs: it is redone only when a source changes.
+
+Visible effects: `Generating mutants with cargo-mutants...` now appears in the
+build log rather than in each shard's test log, and a mutation target has one
+more action (`RustMutantList`) and one more output
+(`<name>.mutants.json`). Verdicts are unchanged, and
+`//test:build_time_enumeration_test` is the regression test for that.
+
+Set `RUST_MUTATION_TEST_ENUMERATE_AT_RUNTIME=1` in the test environment to make
+a campaign enumerate for itself and ignore the list. It is a diagnostic rather
+than a supported configuration; nothing in the rule turns it on.
+
+The baseline compile and test run still happens per shard. Sharing that would
+mean modelling the execution of a test binary as a build action, whose sandbox
+and environment semantics differ from `bazel test` in ways that would change
+what a baseline means; it is noted as future work in the docs.
+
 ### Added — `incremental`, on by default
 
 Each worker now keeps a rustc incremental cache across the mutants it

@@ -335,6 +335,102 @@ pub fn verify_mutation_confined(
     Ok(())
 }
 
+/// The mutant list `--enumerate` writes and a campaign reads back.
+///
+/// Enumeration is the same work for every shard of a target and depends only
+/// on the sources, so it happens once, in a build action, and the campaign
+/// loads the result. This is that file's format.
+///
+/// Deliberately *not* `mutants.out/mutants.json`, which it resembles: that one
+/// is a report artifact whose shape is a promise to whoever reads a campaign's
+/// output, and it carries no diffs. This one is an internal handover between
+/// two halves of the same tool, and a mutant is nothing without its diff --
+/// applying it is how the mutated source is produced.
+pub mod list {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use serde_json::{json, Value};
+
+    use crate::outcome::Mutant;
+
+    use super::{string_field, usize_field};
+
+    /// Serialize a mutant list, in the order enumeration produced it.
+    ///
+    /// The order is not sorted here because it is already deterministic:
+    /// sources are enumerated in sorted path order, and cargo-mutants' own
+    /// order within a file is preserved. Sorting again would only change which
+    /// mutants land in which shard.
+    pub fn to_json(mutants: &[Arc<Mutant>]) -> String {
+        let items: Vec<Value> = mutants
+            .iter()
+            .map(|mutant| {
+                json!({
+                    "file": crate::display_path(&mutant.source_path),
+                    "name": mutant.name,
+                    "unlocated_name": mutant.unlocated_name,
+                    "genre": mutant.genre,
+                    "description": mutant.description,
+                    "span": {
+                        "start": {
+                            "line": mutant.span_start_line,
+                            "column": mutant.span_start_column,
+                        },
+                        "end": {
+                            "line": mutant.span_end_line,
+                            "column": mutant.span_end_column,
+                        },
+                    },
+                    "diff": mutant.diff,
+                })
+            })
+            .collect();
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&Value::Array(items)).unwrap_or_default()
+        )
+    }
+
+    /// Read a list back, rejecting anything that is not one of ours.
+    ///
+    /// A malformed list has to fail loudly: a campaign that silently ran zero
+    /// mutants would report a perfect score.
+    pub fn from_json(text: &str) -> Result<Vec<Arc<Mutant>>, String> {
+        let value: Value = serde_json::from_str(text)
+            .map_err(|e| format!("Failed to parse the mutant list: {}", e))?;
+        let items = value
+            .as_array()
+            .ok_or_else(|| "The mutant list is not a JSON array".to_string())?;
+
+        let mut mutants = Vec::with_capacity(items.len());
+        for item in items {
+            let span = item
+                .get("span")
+                .ok_or_else(|| "A mutant in the list has no span".to_string())?;
+            let start = span
+                .get("start")
+                .ok_or_else(|| "A mutant's span has no start".to_string())?;
+            let end = span
+                .get("end")
+                .ok_or_else(|| "A mutant's span has no end".to_string())?;
+            mutants.push(Arc::new(Mutant {
+                source_path: PathBuf::from(string_field(item, "file")?),
+                name: string_field(item, "name")?,
+                unlocated_name: string_field(item, "unlocated_name")?,
+                genre: string_field(item, "genre")?,
+                description: string_field(item, "description")?,
+                span_start_line: usize_field(start, "line")?,
+                span_start_column: usize_field(start, "column")?,
+                span_end_line: usize_field(end, "line")?,
+                span_end_column: usize_field(end, "column")?,
+                diff: string_field(item, "diff")?,
+            }));
+        }
+        Ok(mutants)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

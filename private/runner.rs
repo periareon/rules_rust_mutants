@@ -5,6 +5,7 @@
 //! runs the resulting test binary, and scores the result using the same
 //! taxonomy cargo-mutants uses.
 
+mod enumerate;
 mod glob;
 mod merge;
 mod mutants_json;
@@ -132,6 +133,12 @@ struct Args {
     /// Names from the rule's `env_inherit`, read from this process's
     /// environment. Unlike `env`, the values genuinely come from outside.
     env_inherit: Vec<String>,
+    /// A mutant list enumerated at build time, if the rule supplied one.
+    ///
+    /// Absent means enumerate now, which is what a runner invoked by hand or
+    /// by a unit test does. The rule always supplies it: enumeration is the
+    /// same work for every shard, so it happens once as a build action.
+    mutants_list: Option<PathBuf>,
     /// How much of the report goes to stdout.
     ///
     /// `Full` when the flag is absent, which is what every release before the
@@ -212,6 +219,7 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
     let mut infra_failure_patterns = Vec::new();
     let mut env = Vec::new();
     let mut env_inherit = Vec::new();
+    let mut mutants_list = None;
     let mut console_report = ConsoleReport::Full;
     let mut confirm_caught_runs = 0usize;
     let mut jobs = 1usize;
@@ -343,6 +351,9 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
             }
             "--update-target" => {
                 update_target = Some(next_arg_value(raw, &mut i, "--update-target"));
+            }
+            "--mutants-list" => {
+                mutants_list = Some(PathBuf::from(next_arg_value(raw, &mut i, "--mutants-list")));
             }
             "--in-diff" => {
                 in_diff = Some(PathBuf::from(next_arg_value(raw, &mut i, "--in-diff")));
@@ -506,6 +517,7 @@ fn parse_args_from_vec(raw: &[String]) -> Args {
         infra_failure_patterns,
         env,
         env_inherit,
+        mutants_list,
         console_report,
         confirm_caught_runs,
         jobs,
@@ -1061,10 +1073,23 @@ impl Filters<'_> {
 /// that stopped it.
 type EnumerationSlot = Mutex<Option<Result<Vec<Arc<Mutant>>, String>>>;
 
+/// One source file as enumeration sees it.
+///
+/// The two paths are the same everywhere except a build action: `--enumerate`
+/// reads a generated source at its exec-root path, while the mutants of it
+/// have to be named after the runfiles-relative path the campaign will know it
+/// by. See `enumerate`.
+pub struct EnumerationSource {
+    /// The path a mutant of this file is named after.
+    pub name: PathBuf,
+    /// Where the bytes are, relative to this process's working directory.
+    pub read_path: PathBuf,
+    pub text: String,
+}
+
 /// Enumerate one source file's mutants with its own cargo-mutants process.
 fn enumerate_source(
-    source_path: &Path,
-    source: &str,
+    source: &EnumerationSource,
     cargo_mutants: &Path,
     cargo: &Path,
     mutants_config: Option<&Path>,
@@ -1079,7 +1104,7 @@ fn enumerate_source(
         .arg("--json")
         .arg("--diff")
         .arg("--Zmutate-file")
-        .arg(source_path);
+        .arg(&source.read_path);
     if let Some(config) = mutants_config {
         command.arg("--config").arg(config);
     }
@@ -1088,7 +1113,7 @@ fn enumerate_source(
     let output = command.output().map_err(|e| {
         format!(
             "Failed to run cargo-mutants --Zmutate-file for {}: {}",
-            source_path.display(),
+            source.read_path.display(),
             e
         )
     })?;
@@ -1096,7 +1121,7 @@ fn enumerate_source(
     if !output.status.success() {
         return Err(format!(
             "cargo-mutants --Zmutate-file failed for {}:\n{}",
-            source_path.display(),
+            source.read_path.display(),
             format_streams(&output.stdout, &output.stderr)
         ));
     }
@@ -1104,12 +1129,14 @@ fn enumerate_source(
     let json = String::from_utf8_lossy(&output.stdout);
     let raw_mutants = parse_mutants_json(&json)?;
 
-    let display = display_path(source_path);
-    let file_basename = basename(source_path);
+    // Named after `name`, rewritten from the basename cargo-mutants reported,
+    // which is the basename of the file it was pointed at.
+    let display = display_path(&source.name);
+    let file_basename = basename(&source.read_path);
     // The same two splits of the same source text for every mutant in this
     // file, so they are taken once here rather than inside the loop.
-    let diff_lines: Vec<&str> = source.split_inclusive('\n').collect();
-    let source_lines: Vec<&str> = source.lines().collect();
+    let diff_lines: Vec<&str> = source.text.split_inclusive('\n').collect();
+    let source_lines: Vec<&str> = source.text.lines().collect();
 
     let mut mutants = Vec::with_capacity(raw_mutants.len());
     for raw in raw_mutants {
@@ -1126,7 +1153,7 @@ fn enumerate_source(
         let mutated_source = apply_unified_diff(&diff_lines, &raw.diff).map_err(|e| {
             format!(
                 "Failed to apply cargo-mutants diff for {} ({}): {}",
-                source_path.display(),
+                source.name.display(),
                 name,
                 e
             )
@@ -1150,7 +1177,7 @@ fn enumerate_source(
             .to_string();
 
         mutants.push(Arc::new(Mutant {
-            source_path: source_path.to_path_buf(),
+            source_path: source.name.clone(),
             name,
             unlocated_name: unlocated,
             genre: raw.genre,
@@ -1171,57 +1198,54 @@ fn collect_mutants_with_cargo_mutants(
     cargo: &Path,
     mutants_config: Option<&Path>,
     filters: &Filters<'_>,
-    sources: &HashMap<PathBuf, String>,
+    sources: Vec<EnumerationSource>,
     base_env: &HashMap<OsString, OsString>,
     jobs: usize,
 ) -> Result<Vec<Arc<Mutant>>, String> {
-    let mut source_paths: Vec<PathBuf> = sources.keys().cloned().collect();
-    source_paths.sort();
+    // Sorted by name so the mutant list -- and therefore which mutants a shard
+    // owns -- does not depend on the order the sources were handed over.
+    let mut sources = sources;
+    sources.sort_by(|a, b| a.name.cmp(&b.name));
 
-    let selected = source_paths.len();
-    let source_paths = filters.select_sources(source_paths)?;
-    if source_paths.len() != selected {
+    let found = sources.len();
+    let selected = filters.select_sources(sources.iter().map(|s| s.name.clone()).collect())?;
+    if selected.len() != found {
         println!(
             "Mutating {} of {} source files after applying `file`/`exclude` globs.",
-            source_paths.len(),
-            selected
+            selected.len(),
+            found
         );
+        let kept: HashSet<&PathBuf> = selected.iter().collect();
+        sources.retain(|source| kept.contains(&source.name));
     }
 
     // One blocking cargo-mutants process per source file, which on a crate with
     // any size to it is the whole of enumeration. Results go into a slot per
-    // file and are flattened in `source_paths` order, so the mutant list is the
-    // same however the work was scheduled -- sharding slices it, and the
-    // `sh_test`s grep the report it produces.
-    let slots: Vec<EnumerationSlot> = source_paths.iter().map(|_| Mutex::new(None)).collect();
+    // file and are flattened in source order, so the mutant list is the same
+    // however the work was scheduled -- sharding slices it, and the `sh_test`s
+    // grep the report it produces.
+    let slots: Vec<EnumerationSlot> = sources.iter().map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
-    let workers = jobs.max(1).min(source_paths.len().max(1));
+    let workers = jobs.max(1).min(sources.len().max(1));
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let slots = &slots;
             let next = &next;
-            let source_paths = &source_paths;
+            let sources = &sources;
             scope.spawn(move || loop {
                 let index = next.fetch_add(1, Ordering::Relaxed);
-                let Some(source_path) = source_paths.get(index) else {
+                let Some(source) = sources.get(index) else {
                     break;
                 };
-                let result = match sources.get(source_path) {
-                    Some(source) => enumerate_source(
-                        source_path,
-                        source,
-                        cargo_mutants,
-                        cargo,
-                        mutants_config,
-                        filters,
-                        base_env,
-                    ),
-                    None => Err(format!(
-                        "Missing source content for {}",
-                        source_path.display()
-                    )),
-                };
+                let result = enumerate_source(
+                    source,
+                    cargo_mutants,
+                    cargo,
+                    mutants_config,
+                    filters,
+                    base_env,
+                );
                 *slots[index]
                     .lock()
                     .expect("no enumeration worker panics while holding a result slot") =
@@ -1246,7 +1270,7 @@ fn collect_mutants_with_cargo_mutants(
 }
 
 fn collect_mutants(
-    sources: &HashMap<PathBuf, String>,
+    sources: Vec<EnumerationSource>,
     cargo_mutants: &Path,
     cargo: &Path,
     mutants_config: Option<&Path>,
@@ -1270,6 +1294,32 @@ fn collect_mutants(
         base_env,
         jobs,
     )
+}
+
+/// The escape hatch from build-time enumeration.
+///
+/// Set to anything non-empty, the campaign enumerates for itself and ignores
+/// the list the rule built. It exists so the two can be compared -- which
+/// `//test:build_time_enumeration_test` does -- and so a consumer who suspects
+/// the action of producing a stale or wrong list can check without patching
+/// the ruleset. Not an attribute: it is a diagnostic, not a configuration.
+const ENUMERATE_AT_RUNTIME_ENV: &str = "RUST_MUTATION_TEST_ENUMERATE_AT_RUNTIME";
+
+fn enumerate_at_runtime() -> bool {
+    std::env::var_os(ENUMERATE_AT_RUNTIME_ENV).is_some_and(|value| !value.is_empty())
+}
+
+/// Load the mutant list a build action enumerated.
+///
+/// The sources it was enumerated from are inputs of that action, so a source
+/// change reruns it; nothing here has to check that the list still matches the
+/// tree. What it does check is that the file parses, because a campaign that
+/// quietly ran zero mutants would report a perfect score.
+fn load_mutants_list(path: &Path) -> Result<Vec<Arc<Mutant>>, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read the mutant list {}: {}", path.display(), e))?;
+    mutants_json::list::from_json(&text)
+        .map_err(|e| format!("{} is not a usable mutant list: {}", path.display(), e))
 }
 
 fn describe_baseline_failure(baseline: &ScenarioOutcome) -> String {
@@ -2948,6 +2998,11 @@ fn run() -> i32 {
     if argv.get(1).map(String::as_str) == Some("--merge-reports") {
         return merge::main(&argv[2..]);
     }
+    // Likewise `--enumerate`, which the rule runs as a build action so that
+    // every shard of a target shares one enumeration; see `enumerate`.
+    if argv.get(1).map(String::as_str) == Some("--enumerate") {
+        return enumerate::main(&argv[2..]);
+    }
 
     ensure_external_symlink();
     if let Err(e) = acknowledge_sharding() {
@@ -3022,15 +3077,36 @@ fn run() -> i32 {
         file_globs: &args.file_globs,
         exclude_globs: &args.exclude_globs,
     };
-    let mutants = match collect_mutants(
-        &sources,
-        &cargo_mutants,
-        &cargo,
-        mutants_config.as_deref(),
-        &filters,
-        &subprocess_env,
-        args.jobs,
-    ) {
+    // The rule enumerates once, as a build action, and every shard of the
+    // target loads that. Enumerating here is the fallback for a runner invoked
+    // outside the rule -- by hand, or by a test that has no build action to
+    // depend on.
+    let enumerated = match args
+        .mutants_list
+        .as_ref()
+        .filter(|_| !enumerate_at_runtime())
+    {
+        Some(path) => load_mutants_list(path),
+        None => collect_mutants(
+            // Enumerating in the same process the campaign runs in: a source
+            // is read from the path it is named after.
+            sources
+                .iter()
+                .map(|(path, text)| EnumerationSource {
+                    name: path.clone(),
+                    read_path: path.clone(),
+                    text: text.clone(),
+                })
+                .collect(),
+            &cargo_mutants,
+            &cargo,
+            mutants_config.as_deref(),
+            &filters,
+            &subprocess_env,
+            args.jobs,
+        ),
+    };
+    let mutants = match enumerated {
         Ok(mutants) => mutants,
         Err(e) => {
             eprintln!("Failed to generate mutants: {}", e);
@@ -3548,6 +3624,7 @@ mod tests {
             infra_failure_patterns: Vec::new(),
             env: Vec::new(),
             env_inherit: Vec::new(),
+            mutants_list: None,
             console_report: ConsoleReport::Full,
             confirm_caught_runs: 0,
             jobs: 1,

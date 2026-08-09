@@ -19,6 +19,7 @@ load(
     ":mutation_compile.bzl",
     "compile_model",
     "rlocation_path",
+    "source_map_args",
     "stripped_path",
 )
 load(
@@ -481,6 +482,72 @@ def _check_crate_is_not_an_alias(ctx):
         ),
     )
 
+def _enumerate_mutants(ctx, model, cargo_mutants_tool):
+    """Enumerate the crate's mutants once, as a build action.
+
+    `cargo-mutants --list` parses source files and nothing else -- it does not
+    build, link or reach the network -- which is what makes enumeration legal
+    to model as an ordinary action. Doing it here rather than inside the test
+    means every shard of a sharded campaign shares one enumeration, and a run
+    that changed no sources reuses the cached one.
+
+    The action runs the same target-configuration binaries the test does.
+    `_check_toolchain_can_run_what_it_builds` has already rejected any
+    configuration where exec and target differ, so they run here; building
+    exec-configuration copies would mean building cargo-mutants -- the largest
+    thing this ruleset compiles -- a second time to no end.
+
+    Args:
+        ctx (ctx): The rule context.
+        model (struct): The compile model, for its sources.
+        cargo_mutants_tool (File): The cargo-mutants executable.
+
+    Returns:
+        File: The mutant list, in the format `--enumerate` writes.
+    """
+    toolchain = model.toolchain
+    source_map = ctx.actions.declare_file(ctx.label.name + ".enumerate_sources")
+    ctx.actions.write(source_map, source_map_args(ctx, model.src_files))
+
+    mutants_list = ctx.actions.declare_file(ctx.label.name + ".mutants.json")
+
+    args = ctx.actions.args()
+    args.add("--enumerate")
+    args.add("--source-map", source_map)
+    args.add("--out", mutants_list)
+    args.add("--cargo", toolchain.cargo)
+    args.add("--cargo-mutants", cargo_mutants_tool)
+    if ctx.file.mutants_config:
+        args.add("--mutants-config", ctx.file.mutants_config)
+    args.add("--jobs", ctx.attr.jobs)
+    args.add_all(ctx.attr.exclude_re, before_each = "--exclude-re")
+    args.add_all(ctx.attr.examine_re, before_each = "--examine-re")
+    args.add_all(ctx.attr.skip_calls, before_each = "--skip-calls")
+    if ctx.attr.skip_calls_defaults != "auto":
+        args.add("--skip-calls-defaults", ctx.attr.skip_calls_defaults)
+    args.add_all(ctx.attr.error_values, before_each = "--error-value")
+    args.add_all(ctx.attr.file, before_each = "--file-glob")
+    args.add_all(ctx.attr.exclude, before_each = "--exclude-glob")
+
+    inputs = [source_map] + model.src_files
+    if ctx.file.mutants_config:
+        inputs.append(ctx.file.mutants_config)
+
+    ctx.actions.run(
+        outputs = [mutants_list],
+        inputs = inputs,
+        tools = [toolchain.cargo, cargo_mutants_tool],
+        executable = ctx.executable._mutation_runner,
+        arguments = [args],
+        mnemonic = "RustMutantList",
+        progress_message = "Enumerating mutants for %{label}",
+        # cargo-mutants shells out to cargo, which without a home of its own
+        # would read and lock the invoking user's registry. The runner points
+        # it at a scratch directory, so nothing here needs the environment.
+        use_default_shell_env = False,
+    )
+    return mutants_list
+
 def rust_mutation_test_impl(ctx, api):
     """Implementation of the `rust_mutation_test` rule, for either ruleset.
 
@@ -540,8 +607,10 @@ def rust_mutation_test_impl(ctx, api):
              "no arguments at all.").format(ctx.label, _ARGS_FILE_ENV),
         )
 
-    # Write the runner args to a param file instead of generating a shell script.
     cargo_mutants_tool = ctx.executable._cargo_mutants
+    mutants_list = _enumerate_mutants(ctx, model, cargo_mutants_tool)
+
+    # Write the runner args to a param file instead of generating a shell script.
     args_file = ctx.actions.declare_file(ctx.label.name + ".mutation_args")
     args_content = ctx.actions.args()
 
@@ -563,6 +632,7 @@ def rust_mutation_test_impl(ctx, api):
     if model.manifest_dir:
         args_content.add("--manifest-dir", model.manifest_dir)
     args_content.add("--sources-file", model.sources_file.short_path)
+    args_content.add("--mutants-list", mutants_list.short_path)
     args_content.add("--inputs-file", model.inputs_file.short_path)
     args_content.add("--rustc-env-file", model.rustc_env_file.short_path)
     args_content.add("--rustc-env-files-list", model.rustc_env_files_list.short_path)
@@ -631,6 +701,7 @@ def rust_mutation_test_impl(ctx, api):
     # every mutation test in the build.
     direct_files = [
         args_file,
+        mutants_list,
         plan_file,
         model.params_file,
         model.sources_file,

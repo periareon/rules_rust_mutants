@@ -196,6 +196,39 @@ def short_path(file):
     """
     return file.short_path
 
+def _name_and_read_path(file):
+    """`Args.add_all(map_each = ...)`: the name to use, and where to read it.
+
+    The two differ for a generated source: an action reads it at its exec-root
+    path, while a campaign knows it by the runfiles-relative path its mutants
+    are named after. A source that is the same under both is written once, and
+    `--enumerate` reads a one-path line as naming itself.
+
+    Args:
+        file (File): The source file to name.
+
+    Returns:
+        str: `<short path>` or `<short path>\t<exec path>`.
+    """
+    if file.short_path == file.path:
+        return file.short_path
+    return "{}\t{}".format(file.short_path, file.path)
+
+def source_map_args(ctx, files):
+    """One `<name>[\t<path>]` line per source, for `--enumerate`.
+
+    Args:
+        ctx (ctx): The rule or aspect context.
+        files: A depset or list of source `File` objects.
+
+    Returns:
+        Args: Ready to hand to `ctx.actions.write`.
+    """
+    args = ctx.actions.args()
+    args.set_param_file_format("multiline")
+    args.add_all(files, map_each = _name_and_read_path, uniquify = True)
+    return args
+
 def path_list_args(ctx, files):
     """One runfiles-relative path per line, expanded when the file is written.
 
@@ -615,6 +648,7 @@ def compile_model(
         manifest_dir = manifest_dir(crate_target.label, rustc_env),
         params_file = params_file,
         sources_file = sources_file,
+        src_files = src_files,
         inputs_file = inputs_file,
         rustc_env_file = rustc_env_file,
         rustc_env_files_list = rustc_env_files_list,

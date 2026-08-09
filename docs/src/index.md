@@ -239,13 +239,24 @@ What it buys is that the runner can compile and run a mutant the way the crate
 is really built. It reconstructs the rustc invocation from rules_rust's own
 argument pipeline, rebuilds every crate between the mutated one and the test
 binary, and substitutes the rebuilt artifacts into a staged runfiles tree — all
-of which needs a mutable working tree and a decision made at run time about
-which mutants exist. Enumeration itself is a subprocess whose output is not
-known until it has run.
+of which needs a mutable working tree.
 
-`shard_count` is the intended mitigation: each shard is a separate Bazel test
-action, so it caches independently, distributes, and re-runs on its own. Use it
-when a campaign is large enough that re-running all of it hurts.
+One piece has been taken back out of the test action: **enumeration**. Working
+out which mutants exist is one `cargo-mutants --list` process per source file,
+it only parses the sources, and it produces the same answer for every shard of a
+target, so it runs as an ordinary build action whose output every shard reads.
+That makes it cached, remotable and invalidated only by a source change. If you
+ever need to check the list against what a campaign would produce for itself,
+set `RUST_MUTATION_TEST_ENUMERATE_AT_RUNTIME=1` and it will enumerate anyway.
+
+The baseline compile and test run is *not* shared that way, and stays per shard.
+Sharing it would mean modelling the execution of a test binary as a build
+action, where the sandbox and environment semantics differ from `bazel test` in
+ways that would change what a baseline means. Future work, not a small change.
+
+`shard_count` is the intended mitigation for the rest: each shard is a separate
+Bazel test action, so it caches independently, distributes, and re-runs on its
+own. Use it when a campaign is large enough that re-running all of it hurts.
 
 **Watch out for inherited sharding.** `TEST_SHARD_INDEX`, `TEST_TOTAL_SHARDS`
 and `TEST_SHARD_STATUS_FILE` reach child processes through the environment. If
