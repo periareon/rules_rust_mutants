@@ -36,9 +36,15 @@ rust_library(
     lint_config = ":mutation_fixture_lints",
 )
 
+# `console_report = "full"` on a fixture means its support test reads the flat
+# per-mutant verdict list, which only that mode prints. The default `missed`
+# names the missed, timed-out and unviable mutants and says nothing about the
+# caught ones, so a test that has to see a CAUGHT -- or to compare two runs
+# mutant for mutant -- has to ask for the full report.
 rust_mutation_test(
     name = "multifile_example_mutation_test",
     size = "small",
+    console_report = "full",
     crate = ":multifile_example",
 )
 
@@ -63,6 +69,7 @@ rust_mutation_test(
     name = "survivor_allow_survivors_example_mutation_test",
     size = "small",
     allow_survivors = True,
+    console_report = "full",
     crate = ":survivor_example",
 )
 
@@ -133,6 +140,7 @@ rust_mutation_test(
 rust_mutation_test(
     name = "filter_examine_re_mutation_test",
     size = "small",
+    console_report = "full",
     crate = ":multifile_example",
     examine_re = ["replace \\+ with"],
     fail_on = [],
@@ -142,6 +150,7 @@ rust_mutation_test(
 rust_mutation_test(
     name = "filter_file_glob_mutation_test",
     size = "small",
+    console_report = "full",
     crate = ":multifile_example",
     fail_on = [],
     # A glob containing "/" matches the whole workspace-relative path.
@@ -152,6 +161,7 @@ rust_mutation_test(
 rust_mutation_test(
     name = "filter_exclude_glob_mutation_test",
     size = "small",
+    console_report = "full",
     crate = ":multifile_example",
     exclude = ["math.rs"],
     fail_on = [],
@@ -161,6 +171,7 @@ rust_mutation_test(
 rust_mutation_test(
     name = "filter_error_values_mutation_test",
     size = "small",
+    console_report = "full",
     crate = ":fallible_example",
     error_values = ["String::from(\"mutated\")"],
     fail_on = [],
@@ -224,6 +235,7 @@ rust_mutation_test(
 rust_mutation_test(
     name = "chain_plan_mutation_test",
     size = "small",
+    console_report = "full",
     crate = ":chain_leaf",
     fail_on = [],
     tags = ["manual"],
@@ -237,6 +249,7 @@ rust_mutation_test(
 rust_mutation_test(
     name = "crate_test_target_mutation_test",
     size = "small",
+    console_report = "full",
     crate = ":survivor_example",
     fail_on = [],
     tags = ["manual"],
@@ -284,6 +297,7 @@ rust_mutation_test(
 rust_mutation_test(
     name = "shardable_mutation_test",
     size = "medium",
+    console_report = "full",
     crate = ":multifile_example",
     fail_on = [],
     tags = ["manual"],
@@ -292,6 +306,7 @@ rust_mutation_test(
 rust_mutation_test(
     name = "shardable_round_robin_mutation_test",
     size = "medium",
+    console_report = "full",
     crate = ":multifile_example",
     fail_on = [],
     sharding = "round-robin",
@@ -301,6 +316,7 @@ rust_mutation_test(
 rust_mutation_test(
     name = "in_diff_mutation_test",
     size = "small",
+    console_report = "full",
     crate = ":multifile_example",
     fail_on = [],
     in_diff = "in_diff/math_only.diff",
@@ -322,6 +338,7 @@ rust_mutation_test(
 rust_mutation_test(
     name = "multifile_parallel_mutation_test",
     size = "medium",
+    console_report = "full",
     crate = ":multifile_example",
     jobs = 4,
     tags = ["manual"],
@@ -330,6 +347,7 @@ rust_mutation_test(
 rust_mutation_test(
     name = "chain_parallel_mutation_test",
     size = "medium",
+    console_report = "full",
     crate = ":chain_leaf",
     fail_on = [],
     jobs = 4,
@@ -391,6 +409,7 @@ rust_test(
 rust_mutation_test(
     name = "infra_failure_mutation_test",
     size = "small",
+    console_report = "full",
     crate = ":infra_failure_lib",
     tags = ["manual"],
     test_targets = [":infra_failure_test"],
@@ -418,6 +437,7 @@ rust_mutation_test(
     name = "flaky_confirmed_mutation_test",
     size = "medium",
     confirm_caught_runs = 2,
+    console_report = "full",
     crate = ":flaky_lib",
     tags = ["manual"],
     test_targets = [":flaky_test"],
@@ -472,6 +492,7 @@ service_test(
 rust_mutation_test(
     name = "service_test_mutation_test",
     size = "medium",
+    console_report = "full",
     crate = ":service_lib",
     tags = ["manual"],
     test_targets = [":service_fixture_test"],
@@ -643,6 +664,7 @@ rust_test(
 rust_mutation_test(
     name = "custom_harness_mutation_test",
     size = "small",
+    console_report = "full",
     crate = ":custom_harness_test",
 )
 

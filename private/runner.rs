@@ -2427,30 +2427,6 @@ fn ensure_external_symlink() {
     }
 }
 
-/// Announce the one-release scoring change.
-///
-/// The version in the banner is a historical constant naming the release the
-/// change shipped in, deliberately *not* tied to `//:version.bzl`'s `VERSION`:
-/// it stays "0.70.0" as the module version moves on.
-fn print_migration_banner(lab: &LabOutcome) {
-    let legacy = lab.legacy_caught();
-    if legacy == lab.caught {
-        return;
-    }
-    println!();
-    println!("NOTE: scoring changed in rules_rust_mutants 0.70.0.");
-    println!(
-        "  Mutants that fail to compile are now reported as UNVIABLE and excluded from the score,"
-    );
-    println!("  and timeouts are reported as TIMEOUT, matching cargo-mutants. Previously all of");
-    println!("  these counted as CAUGHT.");
-    println!(
-        "  Under the previous scoring this run would have reported {} of {} caught.",
-        legacy, lab.total_mutants
-    );
-    println!("  See CHANGELOG.md for how to adjust `fail_on`.");
-}
-
 /// How much of the report goes to stdout.
 ///
 /// Everything is written to `mutants.out` in every mode; this only decides what
@@ -2476,8 +2452,17 @@ impl ConsoleReport {
         }
     }
 
-    /// Whether per-mutant verdicts and the per-category name lists print.
-    fn lists_mutants(self) -> bool {
+    /// Whether every mutant prints with its verdict, caught ones included.
+    ///
+    /// Only `full` does: on a large crate the flat list is mostly `CAUGHT`
+    /// lines that repeat what the categorised lists below already say about
+    /// the mutants a reader came for.
+    fn lists_all_mutants(self) -> bool {
+        self == ConsoleReport::Full
+    }
+
+    /// Whether the per-category lists of interesting mutants print.
+    fn lists_problem_mutants(self) -> bool {
         self != ConsoleReport::Summary
     }
 
@@ -2492,7 +2477,7 @@ const ARTIFACT_POINTER: &str = "Full diffs are in mutants.out/diff/ (test.output
 
 fn print_report(lab: &LabOutcome, mode: ConsoleReport) {
     println!("Generated {} mutants", lab.total_mutants);
-    if mode.lists_mutants() {
+    if mode.lists_all_mutants() {
         for outcome in lab.mutant_outcomes() {
             let mutant = outcome
                 .scenario
@@ -2525,7 +2510,7 @@ fn print_report(lab: &LabOutcome, mode: ConsoleReport) {
         ),
     }
 
-    if mode.lists_mutants() {
+    if mode.lists_problem_mutants() {
         for (summary, heading) in [
             (
                 SummaryOutcome::MissedMutant,
@@ -2578,8 +2563,6 @@ fn print_report(lab: &LabOutcome, mode: ConsoleReport) {
         println!();
         println!("{}", ARTIFACT_POINTER);
     }
-
-    print_migration_banner(lab);
 
     let exit_code = lab.exit_code();
     println!();

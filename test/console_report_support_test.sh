@@ -63,18 +63,21 @@ reject summary " - MISSED" "${summary}"
 reject summary "Missed mutants" "${summary}"
 reject summary "@@" "${summary}"
 
-# missed (the default): every verdict and every missed mutant by name, but no
-# diff bodies.
-expect missed " - MISSED" "${missed}"
+# missed (the default): every missed mutant by name, but no diff bodies and no
+# flat per-verdict list — that one is mostly CAUGHT lines saying what the
+# categorised lists below already say.
 expect missed "Missed mutants" "${missed}"
 expect missed "  - test/survivor/" "${missed}"
 expect missed "Full diffs are in mutants.out/diff/" "${missed}"
+reject missed " - MISSED" "${missed}"
+reject missed " - CAUGHT" "${missed}"
 reject missed "@@" "${missed}"
 reject missed "+++ " "${missed}"
 
-# full: the diffs as well, and no pointer at the artifacts, because nothing was
-# left out of the console.
+# full: the flat verdict list and the diffs as well, and no pointer at the
+# artifacts, because nothing was left out of the console.
 expect full " - MISSED" "${full}"
+expect full " - CAUGHT" "${full}"
 expect full "Missed mutants" "${full}"
 expect full "@@" "${full}"
 expect full "+++ " "${full}"

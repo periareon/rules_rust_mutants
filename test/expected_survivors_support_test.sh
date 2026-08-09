@@ -30,7 +30,7 @@ if [[ "${matching_status}" -ne 0 ]]; then
   exit 1
 fi
 
-if ! grep -q "MISSED" <<<"${matching}"; then
+if ! grep -q "Missed mutants" <<<"${matching}"; then
   echo "The fixture is supposed to have surviving mutants; without them this"
   echo "test would pass whether or not the baseline works."
   echo "${matching}"

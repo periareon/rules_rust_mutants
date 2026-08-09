@@ -25,7 +25,7 @@ if [[ "${status}" -ne 0 ]]; then
   exit 1
 fi
 
-if ! grep -q "UNVIABLE" <<<"${output}"; then
+if ! grep -q "Unviable mutants (did not compile" <<<"${output}"; then
   echo "Expected the mutant that cannot compile to be reported as UNVIABLE."
   echo "${output}"
   exit 1

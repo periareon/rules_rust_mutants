@@ -784,12 +784,14 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
                       "`test.outputs/outputs.zip`; this only decides what you see without " +
                       "unzipping it." +
                       "\n\n" +
-                      "`missed` (the default) lists every mutant's verdict and names the " +
-                      "missed, timed-out and unviable ones, but leaves their diffs in " +
-                      "`mutants.out/diff/`. A campaign over a few hundred mutants otherwise " +
-                      "buries its own summary under tens of thousands of lines of diff." +
+                      "`missed` (the default) names the missed, timed-out and unviable " +
+                      "mutants, but leaves their diffs in `mutants.out/diff/` and says " +
+                      "nothing about the caught ones. A campaign over a few hundred mutants " +
+                      "otherwise buries its own summary under tens of thousands of lines of " +
+                      "diff, most of them for mutants the tests already handle." +
                       "\n\n" +
-                      "`full` prints the diffs too, which is what this rule used to do. " +
+                      "`full` prints every mutant's verdict and the diffs too, which is what " +
+                      "this rule used to do. " +
                       "`summary` prints only the counts, the score and `MUTANTS_EXIT_CODE`." +
                       "\n\n" +
                       "Baseline and infrastructure failures print their diagnosis in every " +

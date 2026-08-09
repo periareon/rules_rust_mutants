@@ -20,12 +20,6 @@ if [[ "${status}" -ne 0 ]]; then
   exit 1
 fi
 
-if ! grep -q "MISSED" <<<"${output}"; then
-  echo "Expected at least one missed (surviving) mutant in rust_test-wrapped output."
-  echo "${output}"
-  exit 1
-fi
-
 if ! grep -q "Missed mutants" <<<"${output}"; then
   echo "Expected missed mutation details to be printed for rust_test-wrapped target."
   echo "${output}"

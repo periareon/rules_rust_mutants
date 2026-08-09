@@ -29,12 +29,6 @@ if [[ "${status}" -ne 0 ]]; then
   exit 1
 fi
 
-if ! grep -q "TIMEOUT" <<<"${output}"; then
-  echo "Expected the non-terminating mutant to be reported as TIMEOUT."
-  echo "${output}"
-  exit 1
-fi
-
 if ! grep -q "Timed out mutants:" <<<"${output}"; then
   echo "Expected timed out mutants to be listed."
   echo "${output}"

@@ -41,12 +41,13 @@ everything.
 | Value | Prints |
 | ----- | ------ |
 | `summary` | Counts, the score, and `MUTANTS_EXIT_CODE`. |
-| `missed` (default) | Every mutant's verdict, and the missed, timed-out and unviable ones by name. |
-| `full` | The diffs of the missed and timed-out mutants as well. |
+| `missed` (default) | The missed, timed-out and unviable mutants by name. |
+| `full` | Every mutant's verdict, and the diffs of the missed and timed-out ones. |
 
-The default leaves diffs out because a campaign over a few hundred mutants
-otherwise buries its own summary. They are in `mutants.out/diff/`, which Bazel
-collects into `test.outputs/outputs.zip`.
+The default leaves out the diffs, and the caught mutants entirely, because a
+campaign over a few hundred mutants otherwise buries its own summary under
+results a reader has no action to take on. Everything is in `mutants.out`,
+which Bazel collects into `test.outputs/outputs.zip`.
 
 Baseline and infrastructure failures print their diagnosis in every mode:
 those are not results to be summarized.

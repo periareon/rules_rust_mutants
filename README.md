@@ -246,10 +246,6 @@ a guarantee. `bazel run //your:my_lib_mutation_test.update` regenerates it.
 Generating mutants with cargo-mutants...
 Running baseline compile+test...
 Generated 4 mutants
-  test/unviable/lib.rs:13:9: replace NotDefault::value -> i32 with 0 - CAUGHT
-  test/unviable/lib.rs:13:9: replace NotDefault::value -> i32 with 1 - CAUGHT
-  test/unviable/lib.rs:13:9: replace NotDefault::value -> i32 with -1 - CAUGHT
-  test/unviable/lib.rs:18:5: replace make -> NotDefault with Default::default() - UNVIABLE
 
 Mutation Testing Summary
 ========================
@@ -262,7 +258,10 @@ Unviable mutants (did not compile; excluded from the score):
 MUTANTS_EXIT_CODE: 0 (Success)
 ```
 
-For missed mutants, a unified diff is printed for each one.
+The caught mutants are not listed: there is nothing to do about them, and
+`mutants.out/outcomes.json` has every verdict. `console_report = "full"` prints
+each mutant with its verdict, plus a unified diff of every missed and timed-out
+one.
 
 ## Local Development
 

@@ -34,11 +34,25 @@ printed:
 Caught 3 of 3 viable mutants (100%); 1 unviable excluded
 ```
 
-For one release the runner also prints what the previous scoring would have
-reported, so the two numbers can be compared directly.
-
 `SURVIVED` is now spelled `MISSED`, matching cargo-mutants. Anything grepping
 the output for `SURVIVED` needs updating.
+
+### Changed — a quieter default report
+
+`console_report = "missed"`, the default, no longer prints the flat
+`<mutant> - <VERDICT>` line for every mutant. It names the missed, timed-out
+and unviable ones in the categorised lists below the summary, as before, and
+says nothing about the caught ones. On a crate with a few hundred mutants the
+flat list was mostly `CAUGHT` lines, and every interesting mutant was printed
+twice: once there and once in the list a reader actually came for.
+
+`console_report = "full"` is unchanged and still prints the flat list, so a CI
+job that greps the log for `- CAUGHT` (or counts verdict lines) either moves to
+`full` or reads `mutants.out/outcomes.json`, which was never abridged.
+
+The one-release "scoring changed in 0.70.0" banner is gone. The scoring change
+itself is documented above; the banner had started to print on every shard of
+every run.
 
 ### Added
 

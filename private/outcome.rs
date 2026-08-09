@@ -494,13 +494,6 @@ impl LabOutcome {
         }
     }
 
-    /// The number this tool reported as "caught" before the taxonomy change.
-    ///
-    /// Only used for the migration banner.
-    pub fn legacy_caught(&self) -> usize {
-        self.caught + self.unviable + self.timeout + self.failure
-    }
-
     pub fn mutant_outcomes(&self) -> impl Iterator<Item = &ScenarioOutcome> {
         self.outcomes.iter().filter(|o| o.scenario.is_mutant())
     }
@@ -685,7 +678,6 @@ mod tests {
         // Not 2/2: the unviable mutant is neither caught nor part of the
         // denominator.
         assert_eq!(lab.score(), Some(1.0));
-        assert_eq!(lab.legacy_caught(), 2);
     }
 
     #[test]
