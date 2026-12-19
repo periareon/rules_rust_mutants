@@ -5,6 +5,8 @@ using the same rustc argument construction pipeline as `rust_test`, and
 reports which mutations are caught by the test suite.
 """
 
+load("@rules_rust//cargo:cargo_toolchain.bzl", "cargo_version_mismatch", "find_cargo")
+
 # buildifier: disable=bzl-visibility
 load("@rules_rust//rust/private:common.bzl", "rust_common")
 
@@ -146,6 +148,12 @@ def _emit_rustc_params_file(ctx, rustc_flags, build_flags_files, compile_inputs,
 def _rust_mutation_test_impl(ctx):
     """Implementation of the rust_mutation_test rule."""
     toolchain = find_toolchain(ctx)
+    cargo = find_cargo(ctx, toolchain)
+    if not cargo.cargo:
+        fail("{}: no `cargo` binary is available. Register a `cargo_toolchain`.".format(ctx.label))
+    mismatch = cargo_version_mismatch(cargo.toolchain, toolchain)
+    if mismatch:
+        fail("{}: {}".format(ctx.label, mismatch))
     crate = _resolve_crate_under_test(ctx)
 
     # Build a test-mode crate model and feed it through the same argument
@@ -235,7 +243,7 @@ def _rust_mutation_test_impl(ctx):
     strip_prefixes = _collect_root_prefixes(
         compile_inputs_list + [
             toolchain.rustc,
-            toolchain.cargo,
+            cargo.cargo,
         ],
     )
     params_file = _emit_rustc_params_file(
@@ -251,7 +259,7 @@ def _rust_mutation_test_impl(ctx):
     args_file = ctx.actions.declare_file(ctx.label.name + ".mutation_args")
     args_content = ctx.actions.args()
     args_content.add("--rustc", toolchain.rustc.short_path)
-    args_content.add("--cargo", toolchain.cargo.short_path)
+    args_content.add("--cargo", cargo.cargo.short_path)
     args_content.add("--cargo-mutants", cargo_mutants_tool.short_path)
     args_content.add("--params", params_file.short_path)
     args_content.add("--crate-root", mutation_test_crate.root.short_path)
@@ -280,12 +288,12 @@ def _rust_mutation_test_impl(ctx):
             rustc_env_file,
             rustc_env_files_list,
             toolchain.rustc,
-            toolchain.cargo,
+            cargo.cargo,
             cargo_mutants_tool,
         ] + compile_inputs_list + ([ctx.file.mutants_config] if ctx.file.mutants_config else []),
     )
 
-    runfiles = ctx.runfiles(files = runfiles_files)
+    runfiles = ctx.runfiles(files = runfiles_files, transitive_files = cargo.files)
     runfiles = runfiles.merge(ctx.attr._mutation_runner[DefaultInfo].default_runfiles)
     runfiles = runfiles.merge(ctx.attr._cargo_mutants[DefaultInfo].default_runfiles)
     crate_default_info = ctx.attr.crate[DefaultInfo]
@@ -388,6 +396,7 @@ Run with: `bazel test //:my_lib_mutation_test --test_output=all`
     fragments = ["cpp"],
     toolchains = [
         str(Label("@rules_rust//rust:toolchain_type")),
+        config_common.toolchain_type(rust_common.cargo_toolchain_type, mandatory = False),
         config_common.toolchain_type("@bazel_tools//tools/cpp:toolchain_type", mandatory = False),
     ],
 )

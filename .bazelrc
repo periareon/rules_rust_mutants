@@ -26,13 +26,12 @@ common --experimental_cc_shared_library
 # Disable network access in sandboxes by default.
 build --sandbox_default_allow_network=false
 
-# Always include autoconf outputs in normal builds.
-build --output_groups=+autoconf_results
-build --output_groups=+autoconf_checks
-
 ###############################################################################
 ## Incompatibility flags
 ###############################################################################
+
+# https://github.com/bazelbuild/bazel/issues/19981
+common --incompatible_auto_exec_groups
 
 # https://github.com/bazelbuild/bazel/issues/8195
 build --incompatible_disallow_empty_glob=true
@@ -40,8 +39,11 @@ build --incompatible_disallow_empty_glob=true
 # https://github.com/bazelbuild/bazel/issues/12821
 build --nolegacy_external_runfiles
 
-# https://github.com/bazelbuild/bazel/issues/23043.
+# https://github.com/bazelbuild/bazel/issues/23043
 build --incompatible_autoload_externally=
+
+# https://github.com/bazelbuild/bazel/issues/12933
+build --incompatible_config_setting_private_default_visibility
 
 ###############################################################################
 ## Linters and Formatters

@@ -386,6 +386,54 @@ fn load_rustc_env(args: &Args) -> Result<HashMap<String, String>, String> {
     Ok(env)
 }
 
+fn command_stdout(program: &str, args: &[&str], env: &[(&str, &str)]) -> Result<String, String> {
+    let output = Command::new(program)
+        .args(args)
+        .envs(env.iter().copied())
+        .output()
+        .map_err(|e| format!("Failed to run {} {}: {}", program, args.join(" "), e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{} {} failed:\n{}",
+            program,
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Bazel adds `DEVELOPER_DIR` and `SDKROOT` to the actions it spawns for Apple
+/// toolchains. The linker wrapper requires both, and tests do not get them, so
+/// they are resolved here from the ambient environment or the selected Xcode.
+fn add_apple_toolchain_env(env: &mut HashMap<String, String>) -> Result<(), String> {
+    if !env.contains_key("DEVELOPER_DIR") {
+        let developer_dir = match std::env::var("DEVELOPER_DIR") {
+            Ok(value) if !value.is_empty() => value,
+            _ => command_stdout("/usr/bin/xcode-select", &["--print-path"], &[])?,
+        };
+        env.insert("DEVELOPER_DIR".to_string(), developer_dir);
+    }
+    if !env.contains_key("SDKROOT") {
+        let sdkroot = match std::env::var("SDKROOT") {
+            Ok(value) if !value.is_empty() => value,
+            _ => {
+                let sdk = env
+                    .get("APPLE_SDK_PLATFORM")
+                    .map(|platform| platform.to_lowercase())
+                    .unwrap_or_else(|| "macosx".to_string());
+                command_stdout(
+                    "/usr/bin/xcrun",
+                    &["--sdk", &sdk, "--show-sdk-path"],
+                    &[("DEVELOPER_DIR", &env["DEVELOPER_DIR"])],
+                )?
+            }
+        };
+        env.insert("SDKROOT".to_string(), sdkroot);
+    }
+    Ok(())
+}
+
 fn load_rustc_params(params_file: &Path) -> Result<Vec<String>, String> {
     let cwd = std::env::current_dir().map_err(|e| {
         format!(
@@ -988,7 +1036,12 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let rustc_env = match load_rustc_env(&args) {
+    let rustc_env = match load_rustc_env(&args).and_then(|mut env| {
+        if cfg!(target_os = "macos") {
+            add_apple_toolchain_env(&mut env)?;
+        }
+        Ok(env)
+    }) {
         Ok(env) => env,
         Err(e) => {
             eprintln!("{}", e);
@@ -1177,6 +1230,17 @@ mod tests {
         let input_paths =
             read_input_paths(&args, &source_paths).expect("input path reading should succeed");
         assert_eq!(input_paths, source_paths);
+    }
+
+    #[test]
+    fn add_apple_toolchain_env_keeps_existing_values() {
+        let mut env = HashMap::from([
+            ("DEVELOPER_DIR".to_string(), "/xcode/dev".to_string()),
+            ("SDKROOT".to_string(), "/xcode/sdk".to_string()),
+        ]);
+        add_apple_toolchain_env(&mut env).expect("existing values need no lookup");
+        assert_eq!(env["DEVELOPER_DIR"], "/xcode/dev");
+        assert_eq!(env["SDKROOT"], "/xcode/sdk");
     }
 
     #[test]

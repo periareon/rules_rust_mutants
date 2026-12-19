@@ -1,7 +1,7 @@
 load("@bazel_skylib//:bzl_library.bzl", "bzl_library")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
-load("//3rdparty/crates:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust_mutants_deps//:defs.bzl", "aliases", "all_crate_deps")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -25,6 +25,8 @@ rust_binary(
         proc_macro = True,
     ),
     rustc_env_files = [":cargo_mutants_toml_env"],
+    # These are upstream sources, so linting them is not useful here.
+    tags = ["no-clippy"],
     deps = all_crate_deps(
         package_name = "",
         normal = True,
@@ -36,8 +38,8 @@ rust_binary(
     srcs = ["runner.rs"],
     edition = "2021",
     deps = [
-        "//3rdparty/crates:serde_json",
         "@rules_rust//rust/runfiles",
+        "@rules_rust_mutants_deps//:serde_json",
     ],
 )
 
@@ -53,8 +55,8 @@ rust_test(
     crate_root = "runner.rs",
     edition = "2021",
     deps = [
-        "//3rdparty/crates:serde_json",
         "@rules_rust//rust/runfiles",
+        "@rules_rust_mutants_deps//:serde_json",
     ],
 )
 
@@ -69,6 +71,7 @@ bzl_library(
     name = "bzl_lib",
     srcs = glob(["**/*.bzl"]),
     deps = [
+        "@rules_rust//cargo:bzl_lib",
         "@rules_rust//rust:bzl_lib",
     ],
 )

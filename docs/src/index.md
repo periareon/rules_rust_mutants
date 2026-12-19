@@ -41,14 +41,6 @@ Current behavior:
 bazel_dep(name = "rules_rust_mutants", version = "{SEE_RELEASE_NOTES}")
 ```
 
-### WORKSPACE
-
-```python
-load("@rules_rust_mutants//:repositories.bzl", "rust_mutation_dependencies")
-
-rust_mutation_dependencies()
-```
-
 ## Usage
 
 ```python
