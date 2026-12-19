@@ -20,16 +20,6 @@ Add the following to your `MODULE.bazel` file:
 bazel_dep(name = "rules_rust_mutants", version = "{SEE_RELEASE_NOTES}")
 ```
 
-### WORKSPACE
-
-If you're using `WORKSPACE`, load repositories with:
-
-```python
-load("@rules_rust_mutants//:repositories.bzl", "rust_mutation_dependencies")
-
-rust_mutation_dependencies()
-```
-
 ### Usage
 
 ```python
