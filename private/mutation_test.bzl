@@ -163,6 +163,7 @@ def _rust_mutation_test_impl(ctx):
         deps = mutation_test_crate.deps.to_list(),
         proc_macro_deps = mutation_test_crate.proc_macro_deps.to_list(),
         aliases = mutation_test_crate.aliases,
+        toolchain = toolchain,
     )
     cc_toolchain, feature_configuration = find_cc_toolchain(ctx)
 
