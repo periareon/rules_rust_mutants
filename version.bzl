@@ -1,3 +1,3 @@
 """rules_rust_mutants version"""
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"

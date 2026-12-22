@@ -2,7 +2,7 @@
 
 module(
     name = "rules_rust_mutants",
-    version = "1.0.0",
+    version = "1.0.1",
 )
 
 bazel_dep(name = "rules_rust", version = "0.76.0")
