@@ -5,7 +5,7 @@ module(
     version = "1.0.0",
 )
 
-bazel_dep(name = "rules_rust", version = "0.76.0")
+bazel_dep(name = "rules_rust", version = "0.76.2")
 bazel_dep(name = "bazel_skylib", version = "1.8.2")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "rules_shell", version = "0.6.1")
@@ -38,7 +38,7 @@ crate.from_cargo(
 )
 use_repo(crate, "rules_rust_mutants_deps")
 
-bazel_dep(name = "rules_rust_mdbook", version = "0.76.0", dev_dependency = True)
+bazel_dep(name = "rules_rust_mdbook", version = "0.76.2", dev_dependency = True)
 bazel_dep(name = "stardoc", version = "0.8.0", dev_dependency = True)
 
 # Temporary compatibility patch for `--incompatible_auto_exec_groups`.
